@@ -23,6 +23,7 @@ public final class ChatService
 
     private static final Pattern STOP = Pattern.compile("(?iu)(?<!\\p{L})(стой|стоять|останься|оставайся|жди|подожди|ждать|stay|stop|wait)(?!\\p{L})");
     private static final Pattern RELEASE = Pattern.compile("(?iu)(?<!\\p{L})(свободен|свободна|гуляй|иди гулять|можешь гулять|you are free|you're free)(?!\\p{L})");
+    private static final Pattern GIVE_TAIL = Pattern.compile("(?iu)^(\\d+|all|\\*)$");
 
     private record Ctx(TavernCharacter ch, TavernClient.Settings st) {}
 
@@ -100,6 +101,7 @@ public final class ChatService
 
             String gear = c.describeGear();
             String world = c.describeWorld();
+            String seen = c.describePlayer(sp);
             List<ChatLine> snapshot = List.copyOf(c.history(id));
 
             StringBuffer raw = new StringBuffer();
@@ -117,7 +119,7 @@ public final class ChatService
                     .thenCompose(x -> {
                         Persona pe = PersonaService.pick(x.st(), sel, nick);
                         return TavernCommands.CLIENT.generate(
-                                buildMessages(x.ch(), x.st(), pe, snapshot, mode, gear, world),
+                                buildMessages(x.ch(), x.st(), pe, snapshot, mode, gear, world, seen),
                                 x.ch().name(), pe.name(), x.st(), stream, onDelta);
                     })
                     .whenComplete((reply, err) -> sp.getServer().execute(() -> {
@@ -161,25 +163,57 @@ public final class ChatService
                 c.follow(sp.getUUID());
                 note(sp, c, new ChatLine(ChatLine.SYSTEM, "stcraft.chat.now_following", name));
             }
-        } else if (marker.equals("[STAY]")) {
+        }
+        else if (marker.equals("[STAY]"))
+        {
             if (!c.isStaying()) {
                 c.stay();
                 note(sp, c, new ChatLine(ChatLine.SYSTEM, "stcraft.chat.now_staying", name));
             }
-        } else if (marker.equals("[FREE]")) {
+        }
+        else if (marker.equals("[FREE]"))
+        {
             if (!c.isFree()) {
                 c.release();
                 note(sp, c, new ChatLine(ChatLine.SYSTEM, "stcraft.chat.now_free", name));
             }
-        } else if (marker.equals("[HOME]")) {
+        }
+        else if (marker.equals("[HOME]"))
+        {
             c.setHome(c.blockPosition());
             note(sp, c, new ChatLine(ChatLine.SYSTEM, "stcraft.chat.home_set", name));
-        } else if (marker.regionMatches(true, 0, "[GIVE:", 0, 6)) {
-            c.giveItem(sp, marker.substring(6, marker.length() - 1).trim());
-        } else if (marker.equals("[GOHOME]")) {
+        }
+        else if (marker.regionMatches(true, 0, "[GIVE:", 0, 6))
+        {
+            giveFromMarker(sp, c, marker.substring(6, marker.length() - 1).trim());
+        }
+        else if (marker.equals("[GOHOME]"))
+        {
             c.goHome();
             note(sp, c, new ChatLine(ChatLine.SYSTEM, "stcraft.chat.going_home", name));
         }
+    }
+
+    /** [GIVE:id], [GIVE:id:N], [GIVE:id:all]. Без количества отдаётся всё, что есть. */
+    private static void giveFromMarker(ServerPlayer sp, CompanionEntity c, String body)
+    {
+        int count = Integer.MAX_VALUE;
+        int cut = body.lastIndexOf(':');
+        if (cut > 0)
+        {
+            String tail = body.substring(cut + 1).trim();
+            if (GIVE_TAIL.matcher(tail).matches())
+            {
+                body = body.substring(0, cut).trim();
+                if (Character.isDigit(tail.charAt(0)))
+                {
+                    try { count = Integer.parseInt(tail); }
+                    catch (NumberFormatException e) { count = Integer.MAX_VALUE; }
+                }
+            }
+        }
+        if (count <= 0) return;
+        c.giveItem(sp, body, count);
     }
 
     private static ChatLine errorLine(Throwable t)
@@ -188,7 +222,7 @@ public final class ChatService
         return new ChatLine(ChatLine.ERROR, te.key(), te.args());
     }
 
-    private static JsonArray buildMessages(TavernCharacter ch, TavernClient.Settings st, Persona pe, List<ChatLine> history, int mode, String gear, String world)
+    private static JsonArray buildMessages(TavernCharacter ch, TavernClient.Settings st, Persona pe, List<ChatLine> history, int mode, String gear, String world, String seen)
     {
         String user = pe.name();
         JsonArray arr = new JsonArray();
@@ -209,7 +243,8 @@ public final class ChatService
         };
         //arr.add(msg("system", mac(Tuning.MARKER_HINT + " " + state, ch.name(), user)));
         //arr.add(msg("system", mac(Tuning.MARKER_HINT + " " + state + " Your gear: " + gear + ".", ch.name(), user)));
-        arr.add(msg("system", mac(Tuning.MARKER_HINT + " " + state + " Your gear: " + gear + ". Surroundings: " + world + ". Mention the surroundings only when it is relevant.", ch.name(), user)));
+        //arr.add(msg("system", mac(Tuning.MARKER_HINT + " " + state + " Your gear: " + gear + ". Surroundings: " + world + ". Mention the surroundings only when it is relevant.", ch.name(), user)));
+        arr.add(msg("system", mac(Tuning.MARKER_HINT + " " + state + " Your gear: " + gear + ". Surroundings: " + world + ". " + seen + " Mention the surroundings and what {{user}} wears only when it is relevant.", ch.name(), user)));
         arr.add(msg("system", st.newChatPrompt()));
 
         List<ChatLine> talk = history.stream().filter(l -> l.role() == ChatLine.PLAYER || l.role() == ChatLine.COMPANION).toList();

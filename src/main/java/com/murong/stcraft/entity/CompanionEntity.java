@@ -204,11 +204,16 @@ public class CompanionEntity extends PathfinderMob
 
     @Override
     protected void registerGoals() {
+        CompanionGoals.OpenPassages passages = new CompanionGoals.OpenPassages(this);
         goalSelector.addGoal(0, new FloatGoal(this));
         goalSelector.addGoal(0, new CompanionGoals.Escape(this, 1.4));
         goalSelector.addGoal(1, new CompanionGoals.Ranged(this));
+        //goalSelector.addGoal(1, new CompanionGoals.Climb(this));
+        goalSelector.addGoal(1, new CompanionGoals.Climb(this, passages));
         goalSelector.addGoal(2, new CompanionGoals.Melee(this));
         goalSelector.addGoal(3, new CompanionGoals.Talk(this));
+        //goalSelector.addGoal(4, new CompanionGoals.OpenPassages(this));
+        goalSelector.addGoal(4, passages);
         goalSelector.addGoal(4, new CompanionGoals.Fetch(this));
         goalSelector.addGoal(5, new CompanionGoals.Follow(this));
         goalSelector.addGoal(6, new OpenDoorGoal(this, true));
@@ -317,6 +322,11 @@ public class CompanionEntity extends PathfinderMob
         CompoundTag inv = new CompoundTag();
         ContainerHelper.saveAllItems(inv, inventory.getItems(), registryAccess());
         tag.put("Inventory", inv);
+
+        if (!level().isClientSide && level().getServer() != null && !getAvatar().isEmpty() && !isDeadOrDying()) {
+            Graveyard.get(level().getServer()).register(getAvatar(), getUUID(),
+                    level().dimension().location().toString(), blockPosition());
+        }
     }
 
     @Override
@@ -655,7 +665,53 @@ public class CompanionEntity extends PathfinderMob
         if (any) player.displayClientMessage(Component.translatable("stcraft.msg.took_all", getName()), true);
     }
 
+    /**
+     * Просьба из чата: [GIVE:id], [GIVE:id:N] или [GIVE:id:all].
+     * Сначала отдаётся рюкзак, затем надетое. Если просят больше, чем есть, отдаётся всё, что есть.
+     * Возвращает, сколько штук отдано.
+     */
+    public int giveItem(ServerPlayer to, String id, int count) {
+        ResourceLocation rl = ResourceLocation.tryParse(id);
+        if (rl == null || count <= 0) return 0;
+
+        int left = count;
+        int total = 0;
+        ItemStack sample = ItemStack.EMPTY;
+
+        for (int i = 0; i < inventory.getContainerSize() && left > 0; i++) {
+            ItemStack st = inventory.getItem(i);
+            if (st.isEmpty() || !BuiltInRegistries.ITEM.getKey(st.getItem()).equals(rl)) continue;
+            ItemStack out = inventory.removeItem(i, Math.min(left, st.getCount()));
+            if (out.isEmpty()) continue;
+            if (sample.isEmpty()) sample = out.copyWithCount(1);
+            left -= out.getCount();
+            total += out.getCount();
+            dropToward(out, to);
+        }
+
+        for (EquipmentSlot s : EquipmentSlot.values()) {
+            if (left <= 0) break;
+            ItemStack st = getItemBySlot(s);
+            if (st.isEmpty() || !BuiltInRegistries.ITEM.getKey(st.getItem()).equals(rl)) continue;
+            ItemStack out = st.copy();
+            setItemSlot(s, ItemStack.EMPTY);
+            if (sample.isEmpty()) sample = out.copyWithCount(1);
+            left -= out.getCount();
+            total += out.getCount();
+            dropToward(out, to);
+        }
+
+        if (total > 0) {
+            Component label = total > 1
+                    ? sample.getHoverName().copy().append(" x" + total)
+                    : sample.getHoverName();
+            to.displayClientMessage(Component.translatable("stcraft.msg.return", getName(), label), false);
+        }
+        return total;
+    }
+
     /** Просьба из чата: [GIVE:id]. */
+    /*
     public boolean giveItem(ServerPlayer to, String id) {
         ResourceLocation rl = ResourceLocation.tryParse(id);
         if (rl == null) return false;
@@ -681,7 +737,7 @@ public class CompanionEntity extends PathfinderMob
             }
         }
         return false;
-    }
+    }*/
 
     /** Что на нём и в руках, для запроса к модели.
     public String describeGear() {
@@ -772,6 +828,34 @@ public class CompanionEntity extends PathfinderMob
         }
         return "equipped: " + (worn.isEmpty() ? "nothing" : worn.toString().trim())
                 + " carried: " + (carried.isEmpty() ? "nothing" : carried.toString().trim());
+    }
+
+    /** Что он видит на игроке: надетое и то, что в руках. Только то, что заметно глазом. */
+    public String describePlayer(Player p) {
+        StringBuilder worn = new StringBuilder();
+        for (EquipmentSlot s : new EquipmentSlot[]{EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET}) {
+            ItemStack st = p.getItemBySlot(s);
+            if (st.isEmpty()) continue;
+            String label = switch (s) {
+                case HEAD -> "head";
+                case CHEST -> "chest";
+                case LEGS -> "legs";
+                default -> "feet";
+            };
+            worn.append(label).append(": ").append(seen(st)).append("; ");
+        }
+
+        StringBuilder hands = new StringBuilder();
+        if (!p.getMainHandItem().isEmpty()) hands.append("main hand: ").append(seen(p.getMainHandItem())).append("; ");
+        if (!p.getOffhandItem().isEmpty()) hands.append("off hand: ").append(seen(p.getOffhandItem())).append("; ");
+
+        return "{{user}} wears: " + (worn.isEmpty() ? "no armor" : worn.toString().trim())
+                + " {{user}} holds: " + (hands.isEmpty() ? "nothing (hands are empty)" : hands.toString().trim());
+    }
+
+    private static String seen(ItemStack st) {
+        String s = BuiltInRegistries.ITEM.getKey(st.getItem()) + " (" + st.getItem().getDescription().getString() + ")";
+        return st.isEnchanted() ? s + ", has an enchantment glint" : s;
     }
 
     public Style weaponStyle() {
@@ -898,7 +982,12 @@ public class CompanionEntity extends PathfinderMob
             }
             server.getPlayerList().broadcastSystemMessage(msg, false);
         }
-        if (!respawn) return;
+
+        if (!respawn)
+        {
+            Graveyard.get(server).forget(getAvatar()); // погиб насовсем, можно призвать заново
+            return;
+        }
 
         CompoundTag snap = new CompoundTag();
         saveWithoutId(snap);

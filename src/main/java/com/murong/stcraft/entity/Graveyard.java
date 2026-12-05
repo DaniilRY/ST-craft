@@ -15,16 +15,36 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.level.saveddata.SavedData;
 
-import java.util.ArrayList;
-import java.util.Iterator;
-import java.util.List;
-import java.util.UUID;
+import java.util.*;
 
 /** Погибшие компаньоны, ожидающие возвращения (хранится на диске, переживает перезапуск). */
-public class Graveyard extends SavedData {
+public class Graveyard extends SavedData
+{
     public record Entry(CompoundTag tag, long due, int mode, UUID follow, BlockPos spot, String spotDim) {}
 
     private final List<Entry> entries = new ArrayList<>();
+
+    public record Where(UUID id, String dim, BlockPos pos) {}
+
+    /** avatar -> где его последний раз видели (нужно, чтобы не призвать второго, пока первый в незагруженном чанке). */
+    private final Map<String, Where> roster = new HashMap<>();
+
+    public Where whereIs(String avatar) { return roster.get(avatar); }
+
+    public void register(String avatar, UUID id, String dim, BlockPos pos) {
+        roster.put(avatar, new Where(id, dim, pos));
+        setDirty();
+    }
+
+    public void forget(String avatar) {
+        if (roster.remove(avatar) != null) setDirty();
+    }
+
+    /** Погиб и ждёт возвращения. */
+    public Entry waiting(String avatar) {
+        for (Entry e : entries) if (avatar.equals(e.tag().getString("Avatar"))) return e;
+        return null;
+    }
 
     public static Graveyard get(MinecraftServer server) {
         return server.overworld().getDataStorage().computeIfAbsent(
@@ -38,6 +58,11 @@ public class Graveyard extends SavedData {
             g.entries.add(new Entry(c.getCompound("Entity"), c.getLong("Due"), c.getInt("Mode"),
                     c.hasUUID("Follow") ? c.getUUID("Follow") : null,
                     BlockPos.of(c.getLong("Spot")), c.getString("SpotDim")));
+        }
+        for (Tag t : tag.getList("Roster", Tag.TAG_COMPOUND)) {
+            CompoundTag c = (CompoundTag) t;
+            g.roster.put(c.getString("Avatar"),
+                    new Where(c.getUUID("Id"), c.getString("Dim"), BlockPos.of(c.getLong("Pos"))));
         }
         return g;
     }
@@ -56,6 +81,17 @@ public class Graveyard extends SavedData {
             list.add(c);
         }
         tag.put("Entries", list);
+
+        ListTag rl = new ListTag();
+        for (var e : roster.entrySet()) {
+            CompoundTag c = new CompoundTag();
+            c.putString("Avatar", e.getKey());
+            c.putUUID("Id", e.getValue().id());
+            c.putString("Dim", e.getValue().dim());
+            c.putLong("Pos", e.getValue().pos().asLong());
+            rl.add(c);
+        }
+        tag.put("Roster", rl);
         return tag;
     }
 
