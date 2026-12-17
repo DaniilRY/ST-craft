@@ -84,6 +84,57 @@ public final class ChatService
         });
     }
 
+    public static void handleAction(ChatActionPayload p, IPayloadContext ctx) {
+        ctx.enqueueWork(() -> {
+            if (!(ctx.player() instanceof ServerPlayer sp)) return;
+            if (!(sp.level().getEntity(p.entityId()) instanceof CompanionEntity c)
+                    || c.distanceToSqr(sp) > Tuning.CHAT_RANGE * Tuning.CHAT_RANGE) {
+                reject(sp, p.entityId(), "stcraft.chat.too_far");
+                return;
+            }
+            if (p.action() == ChatActionPayload.REGENERATE) regenerate(sp, c);
+            else if (p.action() == ChatActionPayload.DELETE_LAST) deleteLast(sp, c);
+        });
+    }
+
+    private static void trimTrailingNotices(List<ChatLine> h) {
+        while (!h.isEmpty()) {
+            int role = h.get(h.size() - 1).role();
+            if (role == ChatLine.PLAYER || role == ChatLine.COMPANION) break;
+            h.remove(h.size() - 1);
+        }
+    }
+
+    private static void deleteLast(ServerPlayer sp, CompanionEntity c) {
+        if (c.isBusy()) {
+            reject(sp, c.getId(), "stcraft.chat.busy");
+            return;
+        }
+        List<ChatLine> h = c.history(sp.getUUID());
+        trimTrailingNotices(h);
+        if (!h.isEmpty()) h.remove(h.size() - 1);
+        PacketDistributor.sendToPlayer(sp, new ChatHistoryPayload(c.getId(), List.copyOf(h), false));
+    }
+
+    private static void regenerate(ServerPlayer sp, CompanionEntity c) {
+        if (c.isBusy()) {
+            reject(sp, c.getId(), "stcraft.chat.busy");
+            return;
+        }
+        List<ChatLine> h = c.history(sp.getUUID());
+        trimTrailingNotices(h);
+        if (!h.isEmpty() && h.get(h.size() - 1).role() == ChatLine.COMPANION) {
+            h.remove(h.size() - 1);
+        }
+        boolean hasPlayer = h.stream().anyMatch(l -> l.role() == ChatLine.PLAYER);
+        if (!hasPlayer) {
+            PacketDistributor.sendToPlayer(sp, new ChatHistoryPayload(c.getId(), List.copyOf(h), false));
+            return;
+        }
+        c.wake();
+        PacketDistributor.sendToPlayer(sp, new ChatHistoryPayload(c.getId(), List.copyOf(h), true));
+        generateReply(sp, c);
+    }
     /** "@имя сообщение" в игровом чате: видят только автор и персонаж. */
     public static void handleMention(ServerChatEvent e)
     {
@@ -141,79 +192,80 @@ public final class ChatService
 
     private static void send(ServerPlayer sp, CompanionEntity c, String text)
     {
-            if (c.isBusy()) {
-                reject(sp, c.getId(), "stcraft.chat.busy");
-                return;
+        if (c.isBusy()) {
+            reject(sp, c.getId(), "stcraft.chat.busy");
+            return;
+        }
+        c.wake();
+
+        UUID id = sp.getUUID();
+        c.addHistory(id, new ChatLine(ChatLine.PLAYER, text));
+
+        if (!c.isStaying() && c.relation(id) != Relation.HOSTILE && STOP.matcher(text).find())
+        {
+            c.stay();
+            note(sp, c, new ChatLine(ChatLine.SYSTEM, "stcraft.chat.now_staying",
+                    List.of(c.getName().getString())));
+        }
+        else if (!c.isFree() && RELEASE.matcher(text).find())
+        {
+            c.release();
+            note(sp, c, new ChatLine(ChatLine.SYSTEM, "stcraft.chat.now_free",
+                    List.of(c.getName().getString())));
+        }
+        generateReply(sp, c);
+    }
+
+    private static void generateReply(ServerPlayer sp, CompanionEntity c)
+    {
+        UUID id = sp.getUUID();
+        String sel = PersonaService.selected(sp);
+        String nick = sp.getGameProfile().getName();
+        boolean stream = Config.STREAMING.get();
+
+        c.setBusy(true);
+        int mode = c.getMode();
+        int affinity = c.getAffinity(id);
+
+        String gear = c.describeGear();
+        String world = c.describeWorld();
+        String seen = c.describePlayer(sp);
+        List<ChatLine> snapshot = List.copyOf(c.history(id));
+
+        StringBuffer raw = new StringBuffer();
+        MarkerFilter live = new MarkerFilter();
+        Consumer<String> onDelta = stream ? d -> {
+            raw.append(d);
+            String safe = live.accept(d);
+            if (!safe.isEmpty()) {
+                sp.getServer().execute(() ->
+                        PacketDistributor.sendToPlayer(sp, new ChatDeltaPayload(c.getId(), safe)));
             }
-            c.wake();
+        } : null;
 
-            UUID id = sp.getUUID();
-            String sel = PersonaService.selected(sp);
-            String nick = sp.getGameProfile().getName();
-            boolean stream = Config.STREAMING.get();
-
-            ChatLine mine = new ChatLine(ChatLine.PLAYER, text);
-            c.addHistory(id, mine);
-            c.setBusy(true);
-
-            if (!c.isStaying() && c.relation(id) != Relation.HOSTILE && STOP.matcher(text).find())
-            {
-                c.stay();
-                note(sp, c, new ChatLine(ChatLine.SYSTEM, "stcraft.chat.now_staying",
-                        List.of(c.getName().getString())));
-            }
-            else if (!c.isFree() && RELEASE.matcher(text).find())
-            {
-                c.release();
-                note(sp, c, new ChatLine(ChatLine.SYSTEM, "stcraft.chat.now_free",
-                        List.of(c.getName().getString())));
-            }
-            int mode = c.getMode();
-            int affinity = c.getAffinity(id);
-
-            String gear = c.describeGear();
-            String world = c.describeWorld();
-            String seen = c.describePlayer(sp);
-            List<ChatLine> snapshot = List.copyOf(c.history(id));
-
-            StringBuffer raw = new StringBuffer();
-            MarkerFilter live = new MarkerFilter();
-            Consumer<String> onDelta = stream ? d -> {
-                raw.append(d);
-                String safe = live.accept(d);
-                if (!safe.isEmpty()) {
-                    sp.getServer().execute(() ->
-                            PacketDistributor.sendToPlayer(sp, new ChatDeltaPayload(c.getId(), safe)));
-                }
-            } : null;
-
-            load(c.getAvatar())
-                    .thenCompose(x -> {
-                        Persona pe = PersonaService.pick(x.st(), sel, nick);
-                        return TavernCommands.CLIENT.generate(
-                                buildMessages(x.ch(), x.st(), pe, snapshot, mode, gear, world, seen, affinity),
-                                x.ch().name(), pe.name(), x.st(), stream, onDelta);
-                    })
-                    .whenComplete((reply, err) -> sp.getServer().execute(() -> {
-                        c.setBusy(false);
-                        MarkerFilter f = new MarkerFilter();
-                        String out = ((f.accept(err == null ? reply : raw.toString())) + f.finish()).trim();
-                        com.murong.stcraft.STCraft.LOGGER.info("Reply raw: {}", err == null ? reply : raw.toString());
-                        if (!out.isEmpty())
-                        {
-                            c.addHistory(id, new ChatLine(ChatLine.COMPANION, out));
-                            tell(sp, c, new ChatLine(ChatLine.COMPANION, out));
-                        }
-                        else
-                        {
-                            c.history(id).removeIf(x -> x == mine);
-                        }
-                        if (err != null) tell(sp, c, errorLine(err));
-                        else if (out.isEmpty() && f.marker() == null) {
-                            tell(sp, c, new ChatLine(ChatLine.ERROR, "stcraft.chat.empty_reply"));
-                        }
-                        for (String m : f.markers()) applyMarker(sp, c, m);
-                    }));
+        load(c.getAvatar())
+                .thenCompose(x -> {
+                    Persona pe = PersonaService.pick(x.st(), sel, nick);
+                    return TavernCommands.CLIENT.generate(
+                            buildMessages(x.ch(), x.st(), pe, snapshot, mode, gear, world, seen, affinity),
+                            x.ch().name(), pe.name(), x.st(), stream, onDelta);
+                })
+                .whenComplete((reply, err) -> sp.getServer().execute(() -> {
+                    c.setBusy(false);
+                    MarkerFilter f = new MarkerFilter();
+                    String out = ((f.accept(err == null ? reply : raw.toString())) + f.finish()).trim();
+                    com.murong.stcraft.STCraft.LOGGER.info("Reply raw: {}", err == null ? reply : raw.toString());
+                    if (!out.isEmpty())
+                    {
+                        c.addHistory(id, new ChatLine(ChatLine.COMPANION, out));
+                        tell(sp, c, new ChatLine(ChatLine.COMPANION, out));
+                    }
+                    if (err != null) tell(sp, c, errorLine(err));
+                    else if (out.isEmpty() && f.marker() == null) {
+                        tell(sp, c, new ChatLine(ChatLine.ERROR, "stcraft.chat.empty_reply"));
+                    }
+                    for (String m : f.markers()) applyMarker(sp, c, m);
+                }));
     }
 
     public static void handleState(ChatStatePayload p, IPayloadContext ctx) {

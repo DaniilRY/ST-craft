@@ -2,6 +2,8 @@
   "entity.stcraft.companion": "Companion",
   "stcraft.chat.you": "You",
   "stcraft.chat.send": "Send",
+  "stcraft.chat.regenerate": "Regenerate last reply",
+  "stcraft.chat.delete_last": "Delete last message",
   "stcraft.chat.settings": "Settings",
   "stcraft.chat.thinking": "thinking…",
   "stcraft.chat.health": "HP: %s/%s",

@@ -3,6 +3,8 @@
   "entity.stcraft.companion": "Компаньон",
   "stcraft.chat.you": "Вы",
   "stcraft.chat.send": "Отправить",
+  "stcraft.chat.regenerate": "Перегенерировать последний ответ",
+  "stcraft.chat.delete_last": "Удалить последнее сообщение",
   "stcraft.chat.settings": "Настройки",
   "stcraft.chat.thinking": "думает…",
   "stcraft.chat.health": "ХП: %s/%s",

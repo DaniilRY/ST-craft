@@ -2,6 +2,8 @@
   "entity.stcraft.companion": "伙伴",
   "stcraft.chat.you": "你",
   "stcraft.chat.send": "发送",
+  "stcraft.chat.regenerate": "重新生成最后一条回复",
+  "stcraft.chat.delete_last": "删除最后一条消息",
   "stcraft.chat.settings": "设置",
   "stcraft.chat.thinking": "思考中…",
   "stcraft.chat.health": "生命值：%s/%s",

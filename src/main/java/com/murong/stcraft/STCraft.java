@@ -92,10 +92,12 @@ public class STCraft
         modEventBus.addListener(STCraft::onAttributes);
 
         modEventBus.addListener((RegisterPayloadHandlersEvent e) -> {
-            var r = e.registrar("3");
+            var r = e.registrar("4");
             r.playToServer(SetSkinPayload.TYPE, SetSkinPayload.CODEC, SetSkinPayload::handle);
             r.playToServer(ChatSendPayload.TYPE, ChatSendPayload.CODEC, ChatService::handleSend);
+            r.playToServer(ChatActionPayload.TYPE, ChatActionPayload.CODEC, ChatService::handleAction);
             r.playToClient(OpenChatPayload.TYPE, OpenChatPayload.CODEC, ClientPayloads::handleOpen);
+            r.playToClient(ChatHistoryPayload.TYPE, ChatHistoryPayload.CODEC, ClientPayloads::handleHistory);
             r.playToClient(ChatReplyPayload.TYPE, ChatReplyPayload.CODEC, ClientPayloads::handleReply);
             r.playToClient(ChatDeltaPayload.TYPE, ChatDeltaPayload.CODEC, ClientPayloads::handleDelta);
             r.playToServer(ChatStatePayload.TYPE, ChatStatePayload.CODEC, ChatService::handleState);

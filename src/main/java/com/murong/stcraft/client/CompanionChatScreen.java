@@ -3,6 +3,7 @@ package com.murong.stcraft.client;
 import com.murong.stcraft.Tuning;
 import com.murong.stcraft.entity.CompanionEntity;
 import com.murong.stcraft.entity.Relation;
+import com.murong.stcraft.network.ChatActionPayload;
 import com.murong.stcraft.network.ChatLine;
 import com.murong.stcraft.network.ChatSendPayload;
 import com.murong.stcraft.network.ChatStatePayload;
@@ -37,6 +38,8 @@ public class CompanionChatScreen extends Screen {
     private int scrollPx;
     private EditBox input;
     private Button sendButton;
+    private Button regenButton;
+    private Button deleteButton;
     private int pingTimer;
     private int affinity;
 
@@ -61,15 +64,19 @@ public class CompanionChatScreen extends Screen {
     protected void init() {
         String keep = input == null ? "" : input.getValue();
         int l = left(), w = panelW();
-        input = new EditBox(font, l, height - 28, w - 24, 20, Component.empty());
+        input = new EditBox(font, l, height - 28, w - 72, 20, Component.empty());
         input.setMaxLength(Tuning.CHAT_INPUT_MAX);
         input.setValue(keep);
         addRenderableWidget(input);
         setInitialFocus(input);
 
-        //sendButton = addRenderableWidget(Button.builder(Component.translatable("stcraft.chat.send"), b -> send()).bounds(l + w - 70, height - 28, 70, 20).build());
-        sendButton = addRenderableWidget(new IconButton(l + w - 20, height - 28, 20, Component.translatable("stcraft.chat.send"), b -> send(), IconButton.ARROW_UP));
-        sendButton.active = !waiting;
+        sendButton = addRenderableWidget(new IconButton(l + w - 68, height - 28, 20,
+                Component.translatable("stcraft.chat.send"), b -> send(), IconButton.ARROW_UP));
+        regenButton = addRenderableWidget(new IconButton(l + w - 44, height - 28, 20,
+                Component.translatable("stcraft.chat.regenerate"), b -> regenerate(), IconButton.REFRESH));
+        deleteButton = addRenderableWidget(new IconButton(l + w - 20, height - 28, 20,
+                Component.translatable("stcraft.chat.delete_last"), b -> deleteLast(), IconButton.CROSS));
+        updateButtons();
         if (minecraft != null && minecraft.player != null) {
             if (minecraft.player.isCreative() || minecraft.player.hasPermissions(2))
             {
@@ -101,19 +108,59 @@ public class CompanionChatScreen extends Screen {
     private void openSkin() {
         if (minecraft != null && minecraft.level != null
                 && minecraft.level.getEntity(entityId) instanceof CompanionEntity c) {
-            minecraft.setScreen(new CompanionSkinScreen(c, affinity));
+            minecraft.setScreen(new CompanionSkinScreen(c, affinity, this));
         }
+    }
+
+    private boolean hasPlayerMessage() {
+        for (ChatLine l : lines) {
+            if (l.role() == ChatLine.PLAYER) return true;
+        }
+        return false;
+    }
+
+    private void updateButtons() {
+        if (sendButton != null) sendButton.active = !waiting;
+        if (regenButton != null) regenButton.active = !waiting && hasPlayerMessage();
+        if (deleteButton != null) deleteButton.active = !waiting && !lines.isEmpty();
     }
 
     private void send() {
         String text = input.getValue().trim();
         if (text.isEmpty() || waiting) return;
+        while (!lines.isEmpty() && lines.get(lines.size() - 1).role() == ChatLine.ERROR) {
+            lines.remove(lines.size() - 1);
+        }
         lines.add(new ChatLine(ChatLine.PLAYER, text));
         PacketDistributor.sendToServer(new ChatSendPayload(entityId, text));
         input.setValue("");
         waiting = true;
-        sendButton.active = false;
         scrollPx = 0;
+        updateButtons();
+        rebuild();
+    }
+
+    private void regenerate() {
+        if (waiting || !hasPlayerMessage()) return;
+        PacketDistributor.sendToServer(new ChatActionPayload(entityId, ChatActionPayload.REGENERATE));
+        streaming = null;
+        waiting = true;
+        scrollPx = 0;
+        updateButtons();
+        rebuild();
+    }
+
+    private void deleteLast() {
+        if (waiting || lines.isEmpty()) return;
+        PacketDistributor.sendToServer(new ChatActionPayload(entityId, ChatActionPayload.DELETE_LAST));
+    }
+
+    public void setHistory(List<ChatLine> history, boolean isWaiting) {
+        lines.clear();
+        lines.addAll(history);
+        streaming = null;
+        waiting = isWaiting;
+        updateButtons();
         rebuild();
     }
 
@@ -121,9 +168,9 @@ public class CompanionChatScreen extends Screen {
         if (l.role() != ChatLine.PLAYER) {
             streaming = null;
             waiting = false;
-            if (sendButton != null) sendButton.active = true;
         }
         lines.add(l);
+        updateButtons();
         rebuild();
     }
 

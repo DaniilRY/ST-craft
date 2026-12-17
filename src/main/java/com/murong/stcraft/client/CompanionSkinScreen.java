@@ -2,6 +2,7 @@ package com.murong.stcraft.client;
 
 import com.murong.stcraft.entity.CompanionEntity;
 import com.murong.stcraft.entity.Relation;
+import com.murong.stcraft.network.ChatStatePayload;
 import com.murong.stcraft.network.SetSkinPayload;
 import net.minecraft.Util;
 import net.minecraft.client.gui.GuiGraphics;
@@ -23,6 +24,7 @@ import java.util.List;
 public class CompanionSkinScreen extends Screen
 {
     private final CompanionEntity companion;
+    private final Screen parent;
     private final List<String> skins = new ArrayList<>();
     private int index;
     private boolean slim;
@@ -32,22 +34,30 @@ public class CompanionSkinScreen extends Screen
     private boolean respawn;
     private int affinity;
     private boolean initialized;
+    private int pingTimer;
     private SkinDropdown dropdown;
     private RelationSlider relationSlider;
 
     public CompanionSkinScreen(CompanionEntity companion)
     {
-        this(companion, ClientPayloads.getAffinity(companion.getId()));
+        this(companion, ClientPayloads.getAffinity(companion.getId()), null);
     }
 
     public CompanionSkinScreen(CompanionEntity companion, int affinity)
     {
+        this(companion, affinity, null);
+    }
+
+    public CompanionSkinScreen(CompanionEntity companion, int affinity, Screen parent)
+    {
         super(Component.translatable("stcraft.settings.title", companion.getName()));
         this.companion = companion;
         this.affinity = Mth.clamp(affinity, Relation.MIN, Relation.MAX);
+        this.parent = parent;
     }
 
     public int entityId() { return companion.getId(); }
+    public CompanionChatScreen parentChat() { return parent instanceof CompanionChatScreen cs ? cs : null; }
 
     public void setAffinity(int value)
     {
@@ -157,10 +167,37 @@ public class CompanionSkinScreen extends Screen
             }
             PacketDistributor.sendToServer(new SetSkinPayload(
                     companion.getId(), sent, data, slim, child, invulnerable, attackMobs, respawn, affinity));
+            ClientPayloads.setAffinityLocal(companion.getId(), affinity);
+            if (parent instanceof CompanionChatScreen cs) cs.setAffinity(affinity);
             onClose();
         }).bounds(cx - 100, applyY, 98, 20).build());
 
         addRenderableWidget(Button.builder(Component.translatable("stcraft.settings.cancel"), b -> onClose()).bounds(cx + 2, applyY, 98, 20).build());
+
+        if (parent instanceof CompanionChatScreen) {
+            PacketDistributor.sendToServer(new ChatStatePayload(companion.getId(), true));
+        }
+    }
+
+    @Override
+    public void tick()
+    {
+        super.tick();
+        if (parent instanceof CompanionChatScreen && ++pingTimer >= 20) {
+            pingTimer = 0;
+            PacketDistributor.sendToServer(new ChatStatePayload(companion.getId(), true));
+        }
+    }
+
+    @Override
+    public boolean isPauseScreen() { return false; }
+
+    @Override
+    public void onClose()
+    {
+        if (minecraft != null) {
+            minecraft.setScreen(parent);
+        }
     }
 
     /** Название скина, которого нет в вашей папке. Старая строка остаётся, если сервер названия не знает. */

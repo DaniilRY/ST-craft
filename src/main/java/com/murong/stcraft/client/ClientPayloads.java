@@ -17,7 +17,17 @@ public final class ClientPayloads
     private ClientPayloads() {}
 
     public static int getAffinity(int entityId) { return AFFINITIES.getOrDefault(entityId, 0); }
+    public static void setAffinityLocal(int entityId, int value) { AFFINITIES.put(entityId, value); }
     public static void reset() { AFFINITIES.clear(); }
+
+    private static CompanionChatScreen activeChat(Minecraft mc, int entityId)
+    {
+        if (mc.screen instanceof CompanionChatScreen cs && cs.entityId() == entityId) return cs;
+        if (mc.screen instanceof CompanionSkinScreen ss && ss.parentChat() != null && ss.parentChat().entityId() == entityId) {
+            return ss.parentChat();
+        }
+        return null;
+    }
 
     public static void handleOpen(OpenChatPayload p, IPayloadContext ctx)
     {
@@ -25,18 +35,25 @@ public final class ClientPayloads
                 new CompanionChatScreen(p.entityId(), p.name(), p.userName(), p.history())));
     }
 
+    public static void handleHistory(ChatHistoryPayload p, IPayloadContext ctx)
+    {
+        ctx.enqueueWork(() -> {
+            CompanionChatScreen cs = activeChat(Minecraft.getInstance(), p.entityId());
+            if (cs != null) cs.setHistory(p.history(), p.waiting());
+        });
+    }
+
     public static void handleAffinity(AffinityPayload p, IPayloadContext ctx)
     {
         ctx.enqueueWork(() -> {
             AFFINITIES.put(p.entityId(), p.value());
-            if (Minecraft.getInstance().screen instanceof CompanionChatScreen cs && cs.entityId() == p.entityId())
-            {
-                cs.setAffinity(p.value());
-            }
-            else if (Minecraft.getInstance().screen instanceof CompanionSkinScreen ss && ss.entityId() == p.entityId())
+            Minecraft mc = Minecraft.getInstance();
+            if (mc.screen instanceof CompanionSkinScreen ss && ss.entityId() == p.entityId())
             {
                 ss.setAffinity(p.value());
             }
+            CompanionChatScreen cs = activeChat(mc, p.entityId());
+            if (cs != null) cs.setAffinity(p.value());
         });
     }
 
@@ -48,10 +65,8 @@ public final class ClientPayloads
     public static void handleDelta(ChatDeltaPayload p, IPayloadContext ctx)
     {
         ctx.enqueueWork(() -> {
-            if (Minecraft.getInstance().screen instanceof CompanionChatScreen cs && cs.entityId() == p.entityId())
-            {
-                cs.appendDelta(p.text());
-            }
+            CompanionChatScreen cs = activeChat(Minecraft.getInstance(), p.entityId());
+            if (cs != null) cs.appendDelta(p.text());
         });
     }
 
@@ -60,7 +75,8 @@ public final class ClientPayloads
         ctx.enqueueWork(() -> {
             Minecraft mc = Minecraft.getInstance();
             ChatLine line = p.line();
-            if (mc.screen instanceof CompanionChatScreen cs && cs.entityId() == p.entityId())
+            CompanionChatScreen cs = activeChat(mc, p.entityId());
+            if (cs != null)
             {
                 cs.add(line);
             }
