@@ -17,7 +17,11 @@ import net.minecraft.server.level.ServerPlayer;
 import net.neoforged.neoforge.network.PacketDistributor;
 import net.neoforged.neoforge.network.handling.IPayloadContext;
 
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
@@ -31,6 +35,7 @@ public final class ChatService
     private static final Pattern STOP = Pattern.compile("(?iu)(?<!\\p{L})(стой|стоять|останься|оставайся|жди|подожди|ждать|stay|stop|wait)(?!\\p{L})");
     private static final Pattern RELEASE = Pattern.compile("(?iu)(?<!\\p{L})(свободен|свободна|гуляй|иди гулять|можешь гулять|you are free|you're free)(?!\\p{L})");
     private static final Pattern GIVE_TAIL = Pattern.compile("(?iu)^(\\d+|all|\\*)$");
+    private static final Pattern EXAMPLE_SPLIT = Pattern.compile("(?i)<START>");
 
     private record Ctx(TavernCharacter ch, TavernClient.Settings st) {}
 
@@ -246,9 +251,11 @@ public final class ChatService
         load(c.getAvatar())
                 .thenCompose(x -> {
                     Persona pe = PersonaService.pick(x.st(), sel, nick);
-                    return TavernCommands.CLIENT.generate(
-                            buildMessages(x.ch(), x.st(), pe, snapshot, mode, gear, world, seen, affinity),
-                            x.ch().name(), pe.name(), x.st(), stream, onDelta);
+                    Lorebook.BookPlan plan = Lorebook.planBooks(x.ch(), x.st(), pe);
+                    return TavernCommands.CLIENT.getWorldInfos(plan.allBooksToFetch())
+                            .thenCompose(books -> TavernCommands.CLIENT.generate(
+                                    buildMessages(x.ch(), x.st(), pe, snapshot, mode, gear, world, seen, affinity, plan, books),
+                                    x.ch().name(), pe.name(), x.st(), stream, onDelta));
                 })
                 .whenComplete((reply, err) -> sp.getServer().execute(() -> {
                     c.setBusy(false);
@@ -353,11 +360,34 @@ public final class ChatService
         return new ChatLine(ChatLine.ERROR, te.key(), te.args());
     }
 
-    private static JsonArray buildMessages(TavernCharacter ch, TavernClient.Settings st, Persona pe, List<ChatLine> history, int mode, String gear, String world, String seen, int affinity)
-    {
+    private static JsonArray buildMessages(
+            TavernCharacter ch,
+            TavernClient.Settings st,
+            Persona pe,
+            List<ChatLine> history,
+            int mode,
+            String gear,
+            String world,
+            String seen,
+            int affinity,
+            Lorebook.BookPlan plan,
+            Map<String, List<Lorebook.Entry>> books
+    ) {
         String user = pe.name();
+        List<ChatLine> talk = history.stream()
+                .filter(l -> l.role() == ChatLine.PLAYER || l.role() == ChatLine.COMPANION)
+                .toList();
+        List<ChatLine> recentTalk = talk.subList(Math.max(0, talk.size() - Tuning.PROMPT_HISTORY), talk.size());
+
+        Lorebook.Result lore = Lorebook.evaluate(ch, st, pe, talk, plan, books);
+
         JsonArray arr = new JsonArray();
-        arr.add(msg("system", mac(st.mainPrompt(), ch.name(), user)));
+        if (!lore.before().isBlank()) arr.add(msg("system", lore.before()));
+
+        String main = mac(st.mainPrompt(ch.systemPrompt()), ch.name(), user);
+        if (!main.isBlank()) arr.add(msg("system", main));
+
+        if (!lore.after().isBlank()) arr.add(msg("system", lore.after()));
 
         StringBuilder card = new StringBuilder();
         if (!ch.description().isBlank()) card.append(ch.description()).append('\n');
@@ -366,26 +396,152 @@ public final class ChatService
         if (!pe.description().isBlank()) card.append(pe.description()).append('\n');
         if (!card.isEmpty()) arr.add(msg("system", mac(card.toString().trim(), ch.name(), user)));
 
+        String nsfw = mac(st.nsfwPrompt(), ch.name(), user);
+        if (!nsfw.isBlank()) arr.add(msg("system", nsfw));
+
         arr.add(msg("system", mac(Tuning.CHAT_HINT, ch.name(), user)));
         String state = switch (mode) {
             case CompanionEntity.FOLLOW -> Tuning.STATE_FOLLOWING;
             case CompanionEntity.STAY -> Tuning.STATE_STAYING;
             default -> Tuning.STATE_FREE;
         };
-        //arr.add(msg("system", mac(Tuning.MARKER_HINT + " " + state, ch.name(), user)));
-        //arr.add(msg("system", mac(Tuning.MARKER_HINT + " " + state + " Your gear: " + gear + ".", ch.name(), user)));
-        //arr.add(msg("system", mac(Tuning.MARKER_HINT + " " + state + " Your gear: " + gear + ". Surroundings: " + world + ". Mention the surroundings only when it is relevant.", ch.name(), user)));
         arr.add(msg("system", mac(Tuning.MARKER_HINT + " " + state + " Your gear: " + gear + ". Surroundings: " + world + ". " + seen + " Mention the surroundings and what {{user}} wears only when it is relevant.", ch.name(), user)));
         arr.add(msg("system", mac(Relation.of(affinity).prompt + " (Your relationship with {{user}} is " + affinity
                 + " on a scale from -10 to 10.) " + Tuning.REACTION_HINT, ch.name(), user)));
-        arr.add(msg("system", st.newChatPrompt()));
 
-        List<ChatLine> talk = history.stream().filter(l -> l.role() == ChatLine.PLAYER || l.role() == ChatLine.COMPANION).toList();
-        for (ChatLine l : talk.subList(Math.max(0, talk.size() - Tuning.PROMPT_HISTORY), talk.size()))
-        {
-            arr.add(msg(l.role() == ChatLine.PLAYER ? "user" : "assistant", l.text()));
+        appendExampleDialogues(arr, ch, st, user, lore);
+
+        String newChat = mac(st.newChatPrompt(), ch.name(), user);
+        if (!newChat.isBlank()) arr.add(msg("system", newChat));
+
+        // Собираем глубинные вставки (World Info @Depth + Author's Note WI + Character's Note depth_prompt)
+        List<Lorebook.DepthInjection> injections = new ArrayList<>(lore.depthInjections());
+        if (!ch.depthPrompt().isBlank()) {
+            injections.add(new Lorebook.DepthInjection(
+                    Math.max(0, ch.depthPromptDepth()),
+                    normalizeRole(ch.depthPromptRole()),
+                    100,
+                    mac(ch.depthPrompt().trim(), ch.name(), user)));
         }
+
+        Map<Integer, List<Lorebook.DepthInjection>> byIndex = new HashMap<>();
+        for (Lorebook.DepthInjection inj : injections) {
+            if (inj.content().isBlank()) continue;
+            int idx = Math.max(0, recentTalk.size() - Math.max(0, inj.depth()));
+            byIndex.computeIfAbsent(idx, k -> new ArrayList<>()).add(inj);
+        }
+        Comparator<Lorebook.DepthInjection> injOrder = Comparator
+                .comparingInt(Lorebook.DepthInjection::depth).reversed()
+                .thenComparingInt(Lorebook.DepthInjection::order);
+
+        for (int i = 0; i <= recentTalk.size(); i++) {
+            List<Lorebook.DepthInjection> atHere = byIndex.get(i);
+            if (atHere != null) {
+                atHere.sort(injOrder);
+                for (Lorebook.DepthInjection inj : atHere) {
+                    arr.add(msg(inj.role(), inj.content()));
+                }
+            }
+            if (i < recentTalk.size()) {
+                ChatLine l = recentTalk.get(i);
+                arr.add(msg(l.role() == ChatLine.PLAYER ? "user" : "assistant", l.text()));
+            }
+        }
+
+        String phi = mac(st.postHistoryInstructions(ch.postHistoryInstructions()), ch.name(), user);
+        if (!phi.isBlank()) arr.add(msg("system", phi));
+
         return arr;
+    }
+
+    /** Разбирает mes_example (и блоки EMTop/EMBottom из Lorebook) на сообщения с name: example_user / example_assistant. */
+    private static void appendExampleDialogues(
+            JsonArray arr,
+            TavernCharacter ch,
+            TavernClient.Settings st,
+            String userName,
+            Lorebook.Result lore
+    ) {
+        List<String> sources = new ArrayList<>();
+        sources.addAll(lore.emTop());
+        if (!ch.mesExample().isBlank()) sources.add(ch.mesExample());
+        sources.addAll(lore.emBottom());
+        if (sources.isEmpty()) return;
+
+        String charName = ch.name();
+        String userPrefix = userName + ":";
+        String charPrefix = charName + ":";
+        String exampleHeader = mac(st.newExampleChatPrompt(), charName, userName);
+
+        for (String src : sources) {
+            String formatted = mac(src, charName, userName).replace("\r", "").trim();
+            if (formatted.isEmpty() || formatted.equalsIgnoreCase("<START>")) continue;
+
+            for (String rawBlock : EXAMPLE_SPLIT.split(formatted)) {
+                String block = rawBlock.trim();
+                if (block.isEmpty()) continue;
+
+                List<JsonObject> parsed = new ArrayList<>();
+                StringBuilder current = new StringBuilder();
+                String currentSysName = null;
+                StringBuilder leading = new StringBuilder();
+
+                for (String line : block.split("\n")) {
+                    if (startsWithPrefix(line, userPrefix)) {
+                        if (currentSysName != null) {
+                            flushExampleTurn(parsed, currentSysName, current);
+                        }
+                        currentSysName = "example_user";
+                        current.append(line.substring(userPrefix.length()).trim());
+                    } else if (startsWithPrefix(line, charPrefix)) {
+                        if (currentSysName != null) {
+                            flushExampleTurn(parsed, currentSysName, current);
+                        }
+                        currentSysName = "example_assistant";
+                        current.append(line.substring(charPrefix.length()).trim());
+                    } else if (currentSysName != null) {
+                        current.append('\n').append(line);
+                    } else {
+                        if (!leading.isEmpty()) leading.append('\n');
+                        leading.append(line);
+                    }
+                }
+                if (currentSysName != null) {
+                    flushExampleTurn(parsed, currentSysName, current);
+                }
+
+                if (parsed.isEmpty() && !leading.isEmpty()) {
+                    // Свободный формат примеров без префиксов "Имя:"
+                    parsed.add(namedMsg("system", "example_assistant", leading.toString().trim()));
+                } else if (!leading.isEmpty() && !leading.toString().isBlank()) {
+                    parsed.add(0, namedMsg("system", "example_assistant", leading.toString().trim()));
+                }
+
+                if (!parsed.isEmpty()) {
+                    if (!exampleHeader.isBlank()) arr.add(msg("system", exampleHeader));
+                    for (JsonObject m : parsed) arr.add(m);
+                }
+            }
+        }
+    }
+
+    private static boolean startsWithPrefix(String line, String prefix)
+    {
+        return line.length() >= prefix.length() && line.regionMatches(true, 0, prefix, 0, prefix.length());
+    }
+
+    private static void flushExampleTurn(List<JsonObject> out, String sysName, StringBuilder buf)
+    {
+        String text = buf.toString().trim();
+        buf.setLength(0);
+        if (!text.isEmpty()) out.add(namedMsg("system", sysName, text));
+    }
+
+    private static String normalizeRole(String role)
+    {
+        if ("user".equalsIgnoreCase(role)) return "user";
+        if ("assistant".equalsIgnoreCase(role)) return "assistant";
+        return "system";
     }
 
     private static JsonObject msg(String role, String content) {
@@ -395,8 +551,17 @@ public final class ChatService
         return o;
     }
 
+    private static JsonObject namedMsg(String role, String name, String content) {
+        JsonObject o = msg(role, content);
+        o.addProperty("name", name);
+        return o;
+    }
+
     private static String mac(String s, String ch, String user) {
-        return s.replace("{{char}}", ch).replace("{{user}}", user);
+        if (s == null || s.isEmpty()) return "";
+        return s.replace("{{char}}", ch).replace("{{user}}", user)
+                .replace("{{CHAR}}", ch).replace("{{USER}}", user)
+                .replace("<BOT>", ch).replace("<USER>", user);
     }
 
     private static void tell(ServerPlayer sp, CompanionEntity c, ChatLine line) {

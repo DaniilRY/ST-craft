@@ -100,6 +100,7 @@ public class CompanionMenu extends AbstractContainerMenu {
 
     @Override
     public boolean stillValid(Player player) {
-        return companion.isAlive() && player.distanceToSqr(companion) < 64.0;
+        return companion.isAlive() && player.distanceToSqr(companion) < 64.0
+                && (player.level().isClientSide || companion.canOpenInventory(player));
     }
 }

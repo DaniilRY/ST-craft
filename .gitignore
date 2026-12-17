@@ -33,5 +33,5 @@ run/
 repo/
 !**/src/**/repo/
 
-UPDATE_PLAN.md
-Tavern/
+/UPDATE_PLAN.md
+/Tavern/

@@ -12,6 +12,7 @@ import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.function.Consumer;
+import java.util.regex.Matcher;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -31,10 +32,17 @@ public class TavernClient
             .connectTimeout(Duration.ofSeconds(5))
             .build();
 
-    private volatile String csrf;
-    private final Map<String, TavernCharacter> cache = new ConcurrentHashMap<>();
+    private static final long CACHE_TTL_MS = 5_000L;
 
-    public record Settings(JsonObject oai, JsonObject power)
+    private record Cached<T>(T value, long expiresAt) {
+        boolean fresh() { return System.currentTimeMillis() < expiresAt; }
+    }
+
+    private volatile String csrf;
+    private final Map<String, Cached<TavernCharacter>> cache = new ConcurrentHashMap<>();
+    private final Map<String, Cached<List<Lorebook.Entry>>> worldCache = new ConcurrentHashMap<>();
+
+    public record Settings(JsonObject root, JsonObject oai, JsonObject power)
     {
         public List<Persona> personas()
         {
@@ -53,27 +61,118 @@ public class TavernClient
             return personas().stream().filter(p -> p.avatar().equals(avatar)).findFirst();
         }
 
-        public String mainPrompt()
+        public String personaLorebook(String personaAvatar)
+        {
+            if (personaAvatar == null || personaAvatar.isBlank()) return "";
+            JsonObject descs = obj(power, "persona_descriptions");
+            return str(obj(descs, personaAvatar), "lorebook").trim();
+        }
+
+        private JsonObject findPrompt(String id)
         {
             JsonElement ps = oai.get("prompts");
             if (ps != null && ps.isJsonArray())
             {
                 for (JsonElement e : ps.getAsJsonArray())
                 {
+                    if (!e.isJsonObject()) continue;
                     JsonObject p = e.getAsJsonObject();
-                    if ("main".equals(str(p, "identifier")) && !str(p, "content").isBlank())
-                    {
-                        return str(p, "content");
+                    if (id.equals(str(p, "identifier"))) return p;
+                }
+            }
+            return null;
+        }
+
+        private boolean isPromptEnabled(String id, boolean defaultEnabled)
+        {
+            JsonElement po = oai.get("prompt_order");
+            if (po != null && po.isJsonArray()) {
+                for (JsonElement group : po.getAsJsonArray()) {
+                    if (!group.isJsonObject()) continue;
+                    JsonObject go = group.getAsJsonObject();
+                    // 100001 — глобальный порядок промптов в SillyTavern
+                    if (go.has("character_id") && (int) num(go, "character_id", 0) != 100001) continue;
+                    JsonElement order = go.get("order");
+                    if (order != null && order.isJsonArray()) {
+                        for (JsonElement item : order.getAsJsonArray()) {
+                            if (!item.isJsonObject()) continue;
+                            JsonObject io = item.getAsJsonObject();
+                            if (id.equals(str(io, "identifier"))) {
+                                return !io.has("enabled") || bool(io, "enabled", defaultEnabled);
+                            }
+                        }
                     }
                 }
             }
-            return "Write {{char}}'s next reply in a fictional chat between {{char}} and {{user}}.";
+            return defaultEnabled;
+        }
+
+        public String mainPrompt()
+        {
+            return mainPrompt("");
+        }
+
+        public String mainPrompt(String charSystemPrompt)
+        {
+            JsonObject p = findPrompt("main");
+            String base = p != null && !str(p, "content").isBlank()
+                    ? str(p, "content")
+                    : "Write {{char}}'s next reply in a fictional chat between {{char}} and {{user}}.";
+            base = base.replace("{{charIfNotGroup}}", "{{char}}");
+
+            boolean forbid = p != null && bool(p, "forbid_overrides", false);
+            boolean preferChar = bool(power, "prefer_character_prompt", true);
+            if (!forbid && preferChar && charSystemPrompt != null && !charSystemPrompt.isBlank()) {
+                return applyOverride(base, charSystemPrompt.trim());
+            }
+            return isPromptEnabled("main", true) ? base : "";
+        }
+
+        public String nsfwPrompt()
+        {
+            if (!isPromptEnabled("nsfw", true)) return "";
+            JsonObject p = findPrompt("nsfw");
+            return p != null ? str(p, "content").trim() : "";
+        }
+
+        public String postHistoryInstructions(String charPhi)
+        {
+            JsonObject p = findPrompt("jailbreak");
+            boolean enabled = isPromptEnabled("jailbreak", true);
+            String base = enabled && p != null ? str(p, "content").trim() : "";
+
+            boolean forbid = p != null && bool(p, "forbid_overrides", false);
+            boolean preferChar = bool(power, "prefer_character_jailbreak", true);
+            if (!forbid && preferChar && charPhi != null && !charPhi.isBlank()) {
+                return applyOverride(base, charPhi.trim());
+            }
+            return base;
+        }
+
+        private static String applyOverride(String original, String overrideText)
+        {
+            if (overrideText.toLowerCase(Locale.ROOT).contains("{{original}}")) {
+                return overrideText.replaceAll("(?i)\\{\\{original\\}\\}", Matcher.quoteReplacement(original)).trim();
+            }
+            return overrideText;
         }
 
         public String newChatPrompt()
         {
             String s = str(oai, "new_chat_prompt");
             return s.isBlank() ? "[Start a new Chat]" : s;
+        }
+
+        public String newExampleChatPrompt()
+        {
+            String s = str(oai, "new_example_chat_prompt");
+            return s.isBlank() ? "[Example Chat]" : s;
+        }
+
+        public String wiFormat()
+        {
+            String s = str(oai, "wi_format");
+            return s.isBlank() ? "{0}" : s;
         }
     }
 
@@ -120,19 +219,59 @@ public class TavernClient
         return ensureToken().thenApply(v -> true);
     }
 
+    private static TavernCharacter parseCharacter(JsonObject o)
+    {
+        JsonObject data = obj(o, "data");
+        JsonObject ext = obj(data, "extensions");
+        JsonObject dp = obj(ext, "depth_prompt");
+
+        String avatar = str(o, "avatar");
+        String notes = str(o, "creator_notes");
+        if (notes.isEmpty()) notes = str(o, "creatorcomment");
+
+        String world = str(ext, "world");
+        if (world.isBlank()) world = str(o, "world");
+
+        int depthVal = dp.has("depth") ? (int) num(dp, "depth", 4) : 4;
+        String depthRole = str(dp, "role");
+        if (depthRole.isBlank()) depthRole = "system";
+
+        List<Lorebook.Entry> embedded = data.has("character_book")
+                ? Lorebook.parseBook("card:" + avatar, data.get("character_book"))
+                : List.of();
+
+        return new TavernCharacter(
+                str(o, "name"),
+                avatar,
+                str(o, "description"),
+                str(o, "personality"),
+                str(o, "scenario"),
+                str(o, "first_mes"),
+                str(o, "mes_example"),
+                str(o, "system_prompt"),
+                str(o, "post_history_instructions"),
+                notes,
+                str(dp, "prompt"),
+                depthVal,
+                depthRole,
+                world.trim(),
+                embedded
+        );
+    }
+
     public CompletableFuture<List<TavernCharacter>> listCharacters()
     {
         return post("/api/characters/all", new JsonObject()).thenApply(json -> {
             List<TavernCharacter> list = new ArrayList<>();
-            cache.clear();
+            long exp = System.currentTimeMillis() + CACHE_TTL_MS;
             for (JsonElement e : json.getAsJsonArray())
             {
                 JsonObject o = e.getAsJsonObject();
-                TavernCharacter c = new TavernCharacter(
-                        str(o, "name"), str(o, "avatar"), str(o, "description"),
-                        str(o, "personality"), str(o, "scenario"), str(o, "first_mes"));
+                TavernCharacter c = parseCharacter(o);
                 list.add(c);
-                cache.put(c.avatar(), c);
+                if (!bool(o, "shallow", false)) {
+                    cache.put(c.avatar(), new Cached<>(c, exp));
+                }
             }
             return list;
         });
@@ -140,13 +279,59 @@ public class TavernClient
 
     public CompletableFuture<TavernCharacter> getCharacter(String avatar)
     {
-        TavernCharacter c = cache.get(avatar);
-        if (c != null) return CompletableFuture.completedFuture(c);
-        return listCharacters().thenApply(list -> {
-            TavernCharacter f = cache.get(avatar);
-            if (f == null) throw new TavernException("stcraft.error.character_not_found", avatar);
-            return f;
+        Cached<TavernCharacter> c = cache.get(avatar);
+        if (c != null && c.fresh()) return CompletableFuture.completedFuture(c.value());
+
+        JsonObject req = new JsonObject();
+        req.addProperty("avatar_url", avatar);
+        return post("/api/characters/get", req).thenApply(json -> {
+            if (!json.isJsonObject()) throw new TavernException("stcraft.error.character_not_found", avatar);
+            TavernCharacter parsed = parseCharacter(json.getAsJsonObject());
+            cache.put(avatar, new Cached<>(parsed, System.currentTimeMillis() + CACHE_TTL_MS));
+            return parsed;
         });
+    }
+
+    public CompletableFuture<List<Lorebook.Entry>> getWorldInfo(String worldName)
+    {
+        if (worldName == null || worldName.isBlank()) {
+            return CompletableFuture.completedFuture(List.of());
+        }
+        Cached<List<Lorebook.Entry>> cached = worldCache.get(worldName);
+        if (cached != null && cached.fresh()) {
+            return CompletableFuture.completedFuture(cached.value());
+        }
+        JsonObject req = new JsonObject();
+        req.addProperty("name", worldName);
+        return post("/api/worldinfo/get", req)
+                .thenApply(json -> {
+                    List<Lorebook.Entry> entries = Lorebook.parseBook(worldName, json);
+                    worldCache.put(worldName, new Cached<>(entries, System.currentTimeMillis() + CACHE_TTL_MS));
+                    return entries;
+                })
+                .exceptionally(err -> {
+                    STCraft.LOGGER.warn("Failed to load World Info '{}': {}", worldName, rootOf(err).toString());
+                    return List.of();
+                });
+    }
+
+    public CompletableFuture<Map<String, List<Lorebook.Entry>>> getWorldInfos(Collection<String> names)
+    {
+        if (names == null || names.isEmpty()) {
+            return CompletableFuture.completedFuture(Map.of());
+        }
+        Map<String, CompletableFuture<List<Lorebook.Entry>>> futures = new LinkedHashMap<>();
+        for (String name : names) {
+            if (name != null && !name.isBlank()) {
+                futures.putIfAbsent(name, getWorldInfo(name));
+            }
+        }
+        return CompletableFuture.allOf(futures.values().toArray(CompletableFuture[]::new))
+                .thenApply(v -> {
+                    Map<String, List<Lorebook.Entry>> out = new LinkedHashMap<>();
+                    futures.forEach((k, f) -> out.put(k, f.join()));
+                    return out;
+                });
     }
 
     public CompletableFuture<Settings> getSettings()
@@ -158,7 +343,7 @@ public class TavernClient
             JsonObject root = s.isJsonPrimitive()
                     ? JsonParser.parseString(s.getAsString()).getAsJsonObject()
                     : s.getAsJsonObject();
-            return new Settings(obj(root, "oai_settings"), obj(root, "power_user"));
+            return new Settings(root, obj(root, "oai_settings"), obj(root, "power_user"));
         });
     }
 
@@ -414,6 +599,16 @@ public class TavernClient
     {
         JsonElement e = o.get(k);
         return e != null && e.isJsonPrimitive() ? e.getAsDouble() : def;
+    }
+
+    private static boolean bool(JsonObject o, String k, boolean def)
+    {
+        JsonElement e = o.get(k);
+        if (e == null || !e.isJsonPrimitive()) return def;
+        var p = e.getAsJsonPrimitive();
+        if (p.isBoolean()) return p.getAsBoolean();
+        if (p.isNumber()) return p.getAsInt() != 0;
+        return Boolean.parseBoolean(p.getAsString());
     }
 
     private static String trim(String s)

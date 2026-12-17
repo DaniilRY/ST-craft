@@ -571,17 +571,16 @@ public class CompanionEntity extends PathfinderMob
 
     @Override
     protected InteractionResult mobInteract(Player player, InteractionHand hand) {
-        if (player.getItemInHand(hand).isEmpty()) {
-            if (player.isShiftKeyDown()) {
-                if (canEdit(player)) {
-                    //if (!level().isClientSide) takeAll(player);
-                    if (!level().isClientSide && player instanceof ServerPlayer sp) openInventory(sp);
-                    return InteractionResult.sidedSuccess(level().isClientSide);
-                }
-            } else {
-                if (!level().isClientSide && player instanceof ServerPlayer sp) ChatService.open(sp, this);
-                return InteractionResult.sidedSuccess(level().isClientSide);
+        if (player.isShiftKeyDown() && !player.getItemInHand(hand).is(Items.NAME_TAG)) {
+            if (!level().isClientSide && player instanceof ServerPlayer sp) {
+                if (canOpenInventory(sp)) openInventory(sp);
+                else sp.displayClientMessage(Component.translatable("stcraft.relation.refused", getName()), true);
             }
+            return InteractionResult.sidedSuccess(level().isClientSide);
+        }
+        if (player.getItemInHand(hand).isEmpty()) {
+            if (!level().isClientSide && player instanceof ServerPlayer sp) ChatService.open(sp, this);
+            return InteractionResult.sidedSuccess(level().isClientSide);
         }
         return super.mobInteract(player, hand);
     }
@@ -724,6 +723,11 @@ public class CompanionEntity extends PathfinderMob
     public static boolean canEdit(Player p)
     {
         return p.isCreative() || p.hasPermissions(2);
+    }
+
+    public boolean canOpenInventory(Player p)
+    {
+        return canEdit(p) || relation(p.getUUID()) == Relation.FRIENDLY;
     }
 
     public static EquipmentSlot slotFor(ItemStack s)
