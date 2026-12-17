@@ -77,13 +77,15 @@ public class STCraft
         modEventBus.addListener(STCraft::onAttributes);
 
         modEventBus.addListener((RegisterPayloadHandlersEvent e) -> {
-            var r = e.registrar("1");
+            var r = e.registrar("2"); //1
             r.playToServer(SetSkinPayload.TYPE, SetSkinPayload.CODEC, SetSkinPayload::handle);
             r.playToServer(ChatSendPayload.TYPE, ChatSendPayload.CODEC, ChatService::handleSend);
             r.playToClient(OpenChatPayload.TYPE, OpenChatPayload.CODEC, ClientPayloads::handleOpen);
             r.playToClient(ChatReplyPayload.TYPE, ChatReplyPayload.CODEC, ClientPayloads::handleReply);
             r.playToClient(ChatDeltaPayload.TYPE, ChatDeltaPayload.CODEC, ClientPayloads::handleDelta);
             r.playToServer(ChatStatePayload.TYPE, ChatStatePayload.CODEC, ChatService::handleState);
+            r.playToServer(SkinRequestPayload.TYPE, SkinRequestPayload.CODEC, SkinRequestPayload::handle);
+            r.playToClient(SkinDataPayload.TYPE, SkinDataPayload.CODEC, ClientPayloads::handleSkin);
         });
 
         NeoForge.EVENT_BUS.register(this);

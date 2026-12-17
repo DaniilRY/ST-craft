@@ -29,6 +29,8 @@
   "stcraft.settings.child": "Детская модель",
   "stcraft.settings.invulnerable": "Неуязвимость",
   "stcraft.settings.default": "Скин по умолчанию",
+  "stcraft.settings.current_skin": "Текущий скин (с сервера)",
+  "stcraft.settings.skin_rejected": "Скин отклонён: нужен PNG 64x64 весом до 30 КБ",
   "stcraft.settings.model": "Модель",
   "stcraft.settings.model.slim": "Alex (тонкие руки)",
   "stcraft.settings.model.wide": "Steve (широкие руки)",

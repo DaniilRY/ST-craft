@@ -28,6 +28,8 @@
   "stcraft.settings.child": "Child model",
   "stcraft.settings.invulnerable": "Invulnerable",
   "stcraft.settings.default": "Default skin",
+  "stcraft.settings.current_skin": "Current skin (from server)",
+  "stcraft.settings.skin_rejected": "Skin rejected: it must be a PNG, 64x64, up to 30 KB",
   "stcraft.settings.model": "Model",
   "stcraft.settings.model.slim": "Alex (slim arms)",
   "stcraft.settings.model.wide": "Steve (wide arms)",

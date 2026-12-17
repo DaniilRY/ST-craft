@@ -28,6 +28,8 @@
   "stcraft.settings.child": "儿童模型",
   "stcraft.settings.invulnerable": "无敌",
   "stcraft.settings.default": "默认皮肤",
+  "stcraft.settings.current_skin": "当前皮肤（来自服务器）",
+  "stcraft.settings.skin_rejected": "皮肤上传失败：必须为 PNG 格式，尺寸为 64x64，且文件大小不超过 30 KB",
   "stcraft.settings.model": "模型",
   "stcraft.settings.model.slim": "Alex（纤细手臂）",
   "stcraft.settings.model.wide": "Steve（宽大手臂）",

@@ -11,6 +11,9 @@ import net.minecraft.network.chat.Component;
 import net.neoforged.neoforge.network.PacketDistributor;
 import org.lwjgl.glfw.GLFW;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -38,7 +41,16 @@ public class CompanionSkinScreen extends Screen
         skins.clear();
         skins.add("");
         skins.addAll(SkinCache.list());
-        index = Math.max(0, skins.indexOf(companion.getSkinSource()));
+        String current = companion.getSkinSource();
+        // если такой же файл есть в вашей папке, выбираем его, а не серверный хеш
+        if (SkinCache.isHashed(current)) {
+            String local = SkinCache.findLocal(current);
+            if (local != null) current = local;
+        }
+        // скин, заданный на сервере, которого нет в вашей папке: показываем его отдельным пунктом
+        if (!current.isEmpty() && !skins.contains(current)) skins.add(1, current);
+        index = Math.max(0, skins.indexOf(current));
+
         slim = companion.isSlim();
         child = companion.isBaby();
         invulnerable = companion.isFriendlyInvulnerable();
@@ -49,7 +61,8 @@ public class CompanionSkinScreen extends Screen
 
         // 1. Список со скинами
         dropdown = new SkinDropdown(font, cx - 100, 28, 200, 20, skins, index,
-                s -> s.isEmpty() ? Component.translatable("stcraft.settings.default").getString() : s,
+                s -> s.isEmpty() ? Component.translatable("stcraft.settings.default").getString()
+                        : SkinCache.isHashed(s) ? serverSkinName() : SkinCache.displayName(s),
                 i -> index = i);
         addRenderableWidget(dropdown);
 
@@ -89,12 +102,40 @@ public class CompanionSkinScreen extends Screen
 
         // 8. Применить / Отмена
         addRenderableWidget(Button.builder(Component.translatable("stcraft.settings.apply"), b -> {
+            String chosen = skins.get(index);
+            byte[] data = new byte[0];
+            Path f = SkinCache.DIR.resolve(chosen).normalize();
+            boolean local = !chosen.isEmpty() && !SkinCache.isHashed(chosen)
+                    && f.startsWith(SkinCache.DIR) && Files.isRegularFile(f);
+            if (local) { // свой файл: отправляем на сервер
+                try {
+                    data = Files.readAllBytes(f);
+                } catch (IOException ex) {
+                    data = new byte[0];
+                }
+                if (data.length == 0 || data.length > SetSkinPayload.MAX_SKIN_BYTES) {
+                    minecraft.player.displayClientMessage(Component.translatable("stcraft.settings.skin_rejected"), true);
+                    return;
+                }
+            }
+            // вместе со своим файлом шлём его название (в пакете не больше 64 символов)
+            String sent = chosen;
+            if (local) {
+                sent = SkinCache.displayName(chosen);
+                if (sent.length() > 64) sent = sent.substring(0, 64);
+            }
             PacketDistributor.sendToServer(new SetSkinPayload(
-                    companion.getId(), skins.get(index), slim, child, invulnerable, attackMobs, respawn));
+                    companion.getId(), sent, data, slim, child, invulnerable, attackMobs, respawn));
             onClose();
         }).bounds(cx - 100, 200, 98, 20).build());
-        addRenderableWidget(Button.builder(Component.translatable("stcraft.settings.cancel"), b -> onClose())
-                .bounds(cx + 2, 200, 98, 20).build());
+
+        addRenderableWidget(Button.builder(Component.translatable("stcraft.settings.cancel"), b -> onClose()).bounds(cx + 2, 200, 98, 20).build());
+    }
+
+    /** Название скина, которого нет в вашей папке. Старая строка остаётся, если сервер названия не знает. */
+    private String serverSkinName() {
+        String name = companion.getSkinName();
+        return name.isEmpty() ? Component.translatable("stcraft.settings.current_skin").getString() : name;
     }
 
     private void shift(int d) {

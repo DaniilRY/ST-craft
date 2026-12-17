@@ -61,6 +61,8 @@ public class CompanionEntity extends PathfinderMob
     public static final int FREE = 0, STAY = 1, FOLLOW = 2;
     private static final EntityDataAccessor<String> AVATAR = SynchedEntityData.defineId(CompanionEntity.class, EntityDataSerializers.STRING);
     private static final EntityDataAccessor<String> SKIN = SynchedEntityData.defineId(CompanionEntity.class, EntityDataSerializers.STRING);
+    /** Название файла скина без .png: только для показа в настройках. */
+    private static final EntityDataAccessor<String> SKIN_NAME = SynchedEntityData.defineId(CompanionEntity.class, EntityDataSerializers.STRING);
     private static final EntityDataAccessor<Boolean> SLIM = SynchedEntityData.defineId(CompanionEntity.class, EntityDataSerializers.BOOLEAN);
     private static final EntityDataAccessor<Boolean> CHILD = SynchedEntityData.defineId(CompanionEntity.class, EntityDataSerializers.BOOLEAN);
     private static final EntityDataAccessor<Boolean> SHOOTING = SynchedEntityData.defineId(CompanionEntity.class, EntityDataSerializers.BOOLEAN);
@@ -111,6 +113,8 @@ public class CompanionEntity extends PathfinderMob
 
     public String getSkinSource() { return entityData.get(SKIN); }
     public void setSkinSource(String s) { entityData.set(SKIN, s); }
+    public String getSkinName() { return entityData.get(SKIN_NAME); }
+    public void setSkinName(String s) { entityData.set(SKIN_NAME, s); }
     public boolean isSlim() { return entityData.get(SLIM); }
     public void setSlim(boolean slim) { entityData.set(SLIM, slim); }
     public void setChild(boolean child) { entityData.set(CHILD, child); }
@@ -248,6 +252,7 @@ public class CompanionEntity extends PathfinderMob
         super.defineSynchedData(builder);
         builder.define(AVATAR, "");
         builder.define(SKIN, "");
+        builder.define(SKIN_NAME, "");
         builder.define(SLIM, false);
         builder.define(CHILD, false);
         builder.define(MODE, FREE);
@@ -288,6 +293,7 @@ public class CompanionEntity extends PathfinderMob
         tag.putLong("Spot", spot.asLong());
         if (spotDim != null) tag.putString("SpotDim", spotDim.toString());
         tag.putString("Skin", getSkinSource());
+        tag.putString("SkinName", getSkinName());
         tag.putBoolean("Slim", isSlim());
         tag.putBoolean("Child", isBaby());
         tag.putInt("Mode", getMode());
@@ -339,6 +345,7 @@ public class CompanionEntity extends PathfinderMob
         spot = tag.contains("Spot") ? BlockPos.of(tag.getLong("Spot")) : home;
         spotDim = tag.contains("SpotDim") ? ResourceLocation.parse(tag.getString("SpotDim")) : homeDim;
         entityData.set(SKIN, tag.getString("Skin"));
+        entityData.set(SKIN_NAME, tag.getString("SkinName"));
         entityData.set(SLIM, tag.getBoolean("Slim"));
         entityData.set(CHILD, tag.getBoolean("Child"));
 

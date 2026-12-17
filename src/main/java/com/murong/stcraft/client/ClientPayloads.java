@@ -17,6 +17,11 @@ public final class ClientPayloads
                 new CompanionChatScreen(p.entityId(), p.name(), p.userName(), p.history())));
     }
 
+    public static void handleSkin(SkinDataPayload p, IPayloadContext ctx)
+    {
+        ctx.enqueueWork(() -> SkinCache.receive(p.skin(), p.data()));
+    }
+
     public static void handleDelta(ChatDeltaPayload p, IPayloadContext ctx)
     {
         ctx.enqueueWork(() -> {
