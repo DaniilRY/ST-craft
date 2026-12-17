@@ -3,6 +3,13 @@ package com.murong.stcraft.tavern;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.murong.stcraft.Config;
+import com.murong.stcraft.STCraft;
+import com.murong.stcraft.entity.Relation;
+import net.minecraft.ChatFormatting;
+import net.minecraft.network.chat.Component;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
+import net.neoforged.neoforge.event.ServerChatEvent;
 import com.murong.stcraft.Tuning;
 import com.murong.stcraft.entity.CompanionEntity;
 import com.murong.stcraft.network.*;
@@ -41,6 +48,7 @@ public final class ChatService
 
     public static void open(ServerPlayer sp, CompanionEntity c)
     {
+        c.wake();
         UUID id = sp.getUUID();
         String sel = PersonaService.selected(sp);
         String nick = sp.getGameProfile().getName();
@@ -52,6 +60,7 @@ public final class ChatService
                         mac(ctx.ch().firstMes(), ctx.ch().name(), pe.name())));
             }
             PacketDistributor.sendToPlayer(sp, new OpenChatPayload(c.getId(), c.getName().getString(), pe.name(), List.copyOf(c.history(id))));
+            PacketDistributor.sendToPlayer(sp, new AffinityPayload(c.getId(), c.getAffinity(id)));
             if (err != null) tell(sp, c, errorLine(err));
         }));
     }
@@ -71,10 +80,72 @@ public final class ChatService
                 reject(sp, p.entityId(), "stcraft.chat.too_far");
                 return;
             }
+            send(sp, c, text);
+        });
+    }
+
+    /** "@имя сообщение" в игровом чате: видят только автор и персонаж. */
+    public static void handleMention(ServerChatEvent e)
+    {
+        String raw = e.getRawText().trim();
+        if (raw.length() < 2 || raw.charAt(0) != '@') return;
+        ServerPlayer sp = e.getPlayer();
+        MinecraftServer server = sp.server;
+        String rest = raw.substring(1);
+
+        CompanionEntity best = null;
+        int bestLen = 0;
+        double bestDist = Double.MAX_VALUE;
+        for (ServerLevel level : server.getAllLevels())
+        {
+            for (CompanionEntity c : level.getEntities(STCraft.COMPANION.get(), x -> x.isAlive() && !x.getAvatar().isEmpty()))
+            {
+                int len = nameLength(rest, c.getName().getString());
+                if (len == 0) continue;
+                double dist = level == sp.level() ? c.distanceToSqr(sp) : Double.MAX_VALUE;
+                if (len > bestLen || (len == bestLen && dist < bestDist)) { best = c; bestLen = len; bestDist = dist; }
+            }
+        }
+
+        if (best == null)
+        {
+            String word = rest.split("[\\s,:]+", 2)[0];
+            if (server.getPlayerList().getPlayerByName(word) != null) return; // обращение к игроку: обычный чат
+            e.setCanceled(true); // не показываем всем то, что писали персонажу
+            sp.sendSystemMessage(Component.translatable("stcraft.chat.mention_unknown", word).withStyle(ChatFormatting.RED));
+            return;
+        }
+
+        e.setCanceled(true);
+        CompanionEntity c = best;
+        double dist = bestDist;
+        String text = rest.substring(bestLen).replaceFirst("^[\\s,:!]+", "").trim();
+        server.execute(() -> {
+            sp.sendSystemMessage(Component.translatable("stcraft.chat.mention_sent", c.getName(), text).withStyle(ChatFormatting.GRAY));
+            if (text.isEmpty()) return;
+            if (dist > Tuning.MENTION_RANGE * Tuning.MENTION_RANGE) reject(sp, c.getId(), "stcraft.chat.too_far");
+            else send(sp, c, text);
+        });
+    }
+
+    /** Сколько символов начала строки занимает имя (полное или первое слово). 0: не он. */
+    private static int nameLength(String text, String name)
+    {
+        for (String n : new String[]{name, name.split(" ", 2)[0]})
+        {
+            if (!n.isEmpty() && text.regionMatches(true, 0, n, 0, n.length())
+                    && (text.length() == n.length() || !Character.isLetterOrDigit(text.charAt(n.length())))) return n.length();
+        }
+        return 0;
+    }
+
+    private static void send(ServerPlayer sp, CompanionEntity c, String text)
+    {
             if (c.isBusy()) {
-                reject(sp, p.entityId(), "stcraft.chat.busy");
+                reject(sp, c.getId(), "stcraft.chat.busy");
                 return;
             }
+            c.wake();
 
             UUID id = sp.getUUID();
             String sel = PersonaService.selected(sp);
@@ -85,7 +156,7 @@ public final class ChatService
             c.addHistory(id, mine);
             c.setBusy(true);
 
-            if (!c.isStaying() && STOP.matcher(text).find())
+            if (!c.isStaying() && c.relation(id) != Relation.HOSTILE && STOP.matcher(text).find())
             {
                 c.stay();
                 note(sp, c, new ChatLine(ChatLine.SYSTEM, "stcraft.chat.now_staying",
@@ -98,6 +169,7 @@ public final class ChatService
                         List.of(c.getName().getString())));
             }
             int mode = c.getMode();
+            int affinity = c.getAffinity(id);
 
             String gear = c.describeGear();
             String world = c.describeWorld();
@@ -119,7 +191,7 @@ public final class ChatService
                     .thenCompose(x -> {
                         Persona pe = PersonaService.pick(x.st(), sel, nick);
                         return TavernCommands.CLIENT.generate(
-                                buildMessages(x.ch(), x.st(), pe, snapshot, mode, gear, world, seen),
+                                buildMessages(x.ch(), x.st(), pe, snapshot, mode, gear, world, seen, affinity),
                                 x.ch().name(), pe.name(), x.st(), stream, onDelta);
                     })
                     .whenComplete((reply, err) -> sp.getServer().execute(() -> {
@@ -142,7 +214,6 @@ public final class ChatService
                         }
                         for (String m : f.markers()) applyMarker(sp, c, m);
                     }));
-        });
     }
 
     public static void handleState(ChatStatePayload p, IPayloadContext ctx) {
@@ -158,6 +229,14 @@ public final class ChatService
     private static void applyMarker(ServerPlayer sp, CompanionEntity c, String marker) {
         if (marker == null) return;
         List<String> name = List.of(c.getName().getString());
+        if (marker.equals("[LIKE]") || marker.equals("[DISLIKE]")) {
+            c.chatReaction(sp, marker.equals("[LIKE]"));
+            return;
+        }
+        if (!c.relation(sp.getUUID()).allows(marker)) {
+            sp.displayClientMessage(Component.translatable("stcraft.relation.refused", c.getName()), true);
+            return;
+        }
         if (marker.equals("[FOLLOW]")) {
             if (!(c.isFollowing() && sp.getUUID().equals(c.getFollowTarget()))) {
                 c.follow(sp.getUUID());
@@ -222,7 +301,7 @@ public final class ChatService
         return new ChatLine(ChatLine.ERROR, te.key(), te.args());
     }
 
-    private static JsonArray buildMessages(TavernCharacter ch, TavernClient.Settings st, Persona pe, List<ChatLine> history, int mode, String gear, String world, String seen)
+    private static JsonArray buildMessages(TavernCharacter ch, TavernClient.Settings st, Persona pe, List<ChatLine> history, int mode, String gear, String world, String seen, int affinity)
     {
         String user = pe.name();
         JsonArray arr = new JsonArray();
@@ -245,6 +324,8 @@ public final class ChatService
         //arr.add(msg("system", mac(Tuning.MARKER_HINT + " " + state + " Your gear: " + gear + ".", ch.name(), user)));
         //arr.add(msg("system", mac(Tuning.MARKER_HINT + " " + state + " Your gear: " + gear + ". Surroundings: " + world + ". Mention the surroundings only when it is relevant.", ch.name(), user)));
         arr.add(msg("system", mac(Tuning.MARKER_HINT + " " + state + " Your gear: " + gear + ". Surroundings: " + world + ". " + seen + " Mention the surroundings and what {{user}} wears only when it is relevant.", ch.name(), user)));
+        arr.add(msg("system", mac(Relation.of(affinity).prompt + " (Your relationship with {{user}} is " + affinity
+                + " on a scale from -10 to 10.) " + Tuning.REACTION_HINT, ch.name(), user)));
         arr.add(msg("system", st.newChatPrompt()));
 
         List<ChatLine> talk = history.stream().filter(l -> l.role() == ChatLine.PLAYER || l.role() == ChatLine.COMPANION).toList();

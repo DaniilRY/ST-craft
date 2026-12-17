@@ -32,3 +32,6 @@ run/
 **/src/generated/**/.cache/
 repo/
 !**/src/**/repo/
+
+UPDATE_PLAN.md
+Tavern/

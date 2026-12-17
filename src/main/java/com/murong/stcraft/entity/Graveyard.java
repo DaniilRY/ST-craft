@@ -100,6 +100,16 @@ public class Graveyard extends SavedData
         setDirty();
     }
 
+    public void onPlayerDeath(UUID playerId) {
+        String idStr = playerId.toString();
+        boolean changed = false;
+        for (Entry e : entries) {
+            ListTag aggro = e.tag().getList("Aggro", Tag.TAG_STRING);
+            if (aggro.removeIf(t -> idStr.equals(t.getAsString()))) changed = true;
+        }
+        if (changed) setDirty();
+    }
+
     public void tick(MinecraftServer server) {
         if (entries.isEmpty()) return;
         long now = server.overworld().getGameTime();

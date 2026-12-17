@@ -3,6 +3,12 @@ package com.murong.stcraft.entity;
 import com.murong.stcraft.Config;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.ai.village.poi.PoiManager;
+import net.minecraft.world.entity.ai.village.poi.PoiTypes;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.BedBlock;
+import net.minecraft.world.level.pathfinder.Path;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.LivingEntity;
@@ -22,6 +28,7 @@ import net.minecraft.world.entity.monster.ZombifiedPiglin;
 import net.minecraft.world.entity.monster.piglin.AbstractPiglin;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BedPart;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
@@ -35,10 +42,14 @@ public final class CompanionGoals {
 
     private static double sq(double d) { return d * d; }
 
-    /** Куда ему сейчас надо: цель навигации или игрок, за которым идёт (в том числе если он выше или ниже на 2+ блока). */
+    /** Куда ему сейчас надо: цель навигации, кровать или игрок, за которым идёт (в том числе если он выше или ниже на 2+ блока). */
     private static BlockPos wantedDestination(CompanionEntity c) {
+        if (c.isSleeping()) return null;
         if (c.getNavigation().isInProgress() && c.getNavigation().getTargetPos() != null) {
             return c.getNavigation().getTargetPos();
+        }
+        if (c.getSleepTarget() != null) {
+            return c.getSleepTarget();
         }
         if (c.isFollowing()) {
             Player p = c.followPlayer();
@@ -50,6 +61,157 @@ public final class CompanionGoals {
             }
         }
         return null;
+    }
+
+    /** Ночью ложится на свободную кровать. Свободный: рядом с точкой стоянки; следующий: когда спит игрок. */
+    public static class Sleep extends Goal {
+        private final CompanionEntity c;
+        private final Map<BlockPos, Integer> unreachable = new HashMap<>();
+        private BlockPos bed;
+        private int nextSearch;
+        private int timeout;
+
+        public Sleep(CompanionEntity c) {
+            this.c = c;
+            setFlags(EnumSet.of(Flag.MOVE, Flag.LOOK, Flag.JUMP));
+        }
+
+        private boolean sleepTime() {
+            Level level = c.level();
+            if (!level.dimensionType().bedWorks() || level.isDay()) return false;
+            if (c.getTarget() != null || c.isTalking() || c.isOnFire() || !c.mayTrySleep()) return false;
+            if (c.isFollowing()) {
+                Player p = c.followPlayer();
+                return p != null && p.isSleeping();
+            }
+            return c.isFree();
+        }
+
+        private boolean freeBed(BlockPos pos) {
+            BlockState s = c.level().getBlockState(pos);
+            return s.getBlock() instanceof BedBlock
+                    && s.getValue(BedBlock.PART) == BedPart.HEAD
+                    && !s.getValue(BedBlock.OCCUPIED);
+        }
+
+        private static BlockPos bedFoot(Level level, BlockPos head) {
+            BlockState s = level.getBlockState(head);
+            return s.getBlock() instanceof BedBlock
+                    ? head.relative(s.getValue(BedBlock.FACING).getOpposite())
+                    : head;
+        }
+
+        /**
+         * Строит путь через Set<BlockPos>, минуя GroundPathNavigation.createPath(BlockPos, int),
+         * который из-за BedBlock.isSolid() поднимает цель над кроватью (или на крышу) и ломает поиск в низких комнатах.
+         */
+        private Path pathToBed(BlockPos head) {
+            BlockPos foot = bedFoot(c.level(), head);
+            return c.getNavigation().createPath(
+                    foot.equals(head) ? Set.of(head) : Set.of(head, foot), 1);
+        }
+
+        private boolean closeToBed(BlockPos head) {
+            if (Math.abs(c.getY() - head.getY()) > 1.5) return false;
+            if (c.distanceToSqr(Vec3.atBottomCenterOf(head)) <= 4.5) return true;
+            BlockPos foot = bedFoot(c.level(), head);
+            return c.distanceToSqr(Vec3.atBottomCenterOf(foot)) <= 4.5;
+        }
+
+        private BlockPos findBed() {
+            if (!(c.level() instanceof ServerLevel sl)) return null;
+            unreachable.entrySet().removeIf(e -> e.getValue() <= c.tickCount);
+
+            BlockPos origin = c.isFollowing() || !c.isInSpotLevel() || c.getSpot().equals(BlockPos.ZERO)
+                    ? c.blockPosition() : c.getSpot();
+            int radius = c.isFollowing() ? HOME_RADIUS : HOME_RADIUS + 4;
+
+            List<BlockPos> candidates = new ArrayList<>(sl.getPoiManager()
+                    .findAll(h -> h.is(PoiTypes.HOME), this::freeBed, origin, radius, PoiManager.Occupancy.ANY)
+                    .filter(p -> !unreachable.containsKey(p))
+                    .sorted(Comparator.comparingDouble(p -> p.distSqr(c.blockPosition())))
+                    .toList());
+
+            if (candidates.isEmpty()) {
+                for (BlockPos p : BlockPos.betweenClosed(
+                        origin.offset(-radius, -4, -radius), origin.offset(radius, 4, radius))) {
+                    if (freeBed(p) && !unreachable.containsKey(p)) candidates.add(p.immutable());
+                }
+                candidates.sort(Comparator.comparingDouble(p -> p.distSqr(c.blockPosition())));
+            }
+
+            c.getNavigation().stop();
+            BlockPos fallback = null;
+            for (BlockPos p : candidates) {
+                if (closeToBed(p)) return p;
+                Path path = pathToBed(p);
+                if (path != null && path.canReach()) return p;
+                if (fallback == null && path != null) fallback = p;
+            }
+            return fallback;
+        }
+
+        @Override
+        public boolean canUse() {
+            if (c.isSleeping()) { // например, после загрузки мира
+                bed = c.getSleepingPos().orElse(null);
+                return bed != null;
+            }
+            if (!sleepTime()) return false;
+            int wait = c.isFollowing() ? nextSearch - 80 : nextSearch;
+            if (c.tickCount < wait) return false;
+            bed = findBed();
+            if (bed == null) {
+                nextSearch = c.tickCount + 100;
+                return false;
+            }
+            return true;
+        }
+
+        @Override
+        public boolean canContinueToUse() {
+            return bed != null && sleepTime() && (c.isSleeping() || (timeout < 300 && freeBed(bed)));
+        }
+
+        @Override
+        public void start() {
+            timeout = 0;
+            c.setSleepTarget(c.isSleeping() ? null : bed);
+            if (!c.isSleeping() && bed != null) {
+                c.getNavigation().stop();
+                Path path = pathToBed(bed);
+                if (path != null) c.getNavigation().moveTo(path, 1.0);
+            }
+        }
+
+        @Override
+        public void stop() {
+            if (!c.isSleeping() && timeout >= 300 && bed != null) {
+                unreachable.put(bed.immutable(), c.tickCount + 2400);
+            }
+            c.setSleepTarget(null);
+            c.getNavigation().stop();
+            if (c.isSleeping()) c.stopSleeping();
+            bed = null;
+        }
+
+        @Override
+        public void tick() {
+            if (c.isSleeping()) {
+                c.setSleepTarget(null);
+                return;
+            }
+            timeout++;
+            if (closeToBed(bed) && freeBed(bed)) {
+                c.setSleepTarget(null);
+                c.getNavigation().stop();
+                c.startSleeping(bed);
+            } else if (timeout % 10 == 1) {
+                c.getNavigation().stop();
+                Path path = pathToBed(bed);
+                if (path != null) c.getNavigation().moveTo(path, 1.0);
+            }
+        }
     }
 
     /** Пока открыт чат, стоит и смотрит на игрока. */
@@ -132,8 +294,8 @@ public final class CompanionGoals {
             this.c = c;
         }
 
-        @Override public boolean canUse() { return c.isFree() && !c.isTalking() && super.canUse(); }
-        @Override public boolean canContinueToUse() { return c.isFree() && !c.isTalking() && super.canContinueToUse(); }
+        @Override public boolean canUse() { return c.isFree() && !c.isTalking() && !c.isSleeping() && super.canUse(); }
+        @Override public boolean canContinueToUse() { return c.isFree() && !c.isTalking() && !c.isSleeping() && super.canContinueToUse(); }
     }
 
     /** Возвращается к дому только в режиме FREE. */
@@ -147,7 +309,7 @@ public final class CompanionGoals {
             this.c = c;
         }
 
-        @Override public boolean canUse() { return c.isFree() && !c.isTalking() && c.getTarget() == null && super.canUse(); }
+        @Override public boolean canUse() { return c.isFree() && !c.isTalking() && !c.isSleeping() && c.getTarget() == null && super.canUse(); }
     }
 
     /** Подходит к вещи, которую бросил игрок (режимы FREE и FOLLOW; в STAY стоит на месте). */
@@ -164,7 +326,7 @@ public final class CompanionGoals {
         @Override
         public boolean canUse() {
             double range = GIFT_RANGE;
-            if (range <= 0 || c.isStaying() || c.isTalking()) return false;
+            if (range <= 0 || c.isStaying() || c.isTalking() || c.isSleeping()) return false;
             target = c.findGift(range);
             return target != null;
         }
@@ -328,8 +490,21 @@ public final class CompanionGoals {
             this.c = c;
         }
 
-        @Override public boolean canUse() { return c.isAttackingMobs() && !c.isStaying() && super.canUse(); }
+        @Override public boolean canUse() { return c.isAttackingMobs() && !c.isStaying() && !c.isSleeping() && super.canUse(); }
         @Override public boolean canContinueToUse() { return c.isAttackingMobs() && super.canContinueToUse(); }
+    }
+
+    /** Нападает на игроков, к которым относится враждебно, если они близко и на виду. */
+    public static class AttackEnemies extends NearestAttackableTargetGoal<Player> {
+        private final CompanionEntity c;
+
+        public AttackEnemies(CompanionEntity c) {
+            super(c, Player.class, 10, true, false,
+                    e -> c.isEnemy(e) && c.distanceToSqr(e) <= sq(HOSTILE_RANGE));
+            this.c = c;
+        }
+
+        @Override public boolean canUse() { return !c.isSleeping() && super.canUse(); }
     }
 
     private static boolean isHostileTarget(LivingEntity e)
@@ -372,7 +547,7 @@ public final class CompanionGoals {
 
         @Override
         public boolean canUse() {
-            if (c.isDeadOrDying() || c.isTalking() || c.getTarget() != null) return false;
+            if (c.isDeadOrDying() || c.isTalking() || c.isSleeping() || c.getTarget() != null) return false;
             int dt = c.tickCount - lastCheck;
             if (dt < 5) return false;
             lastCheck = c.tickCount;
@@ -537,7 +712,7 @@ public final class CompanionGoals {
         }
 
         private BlockPos wantsUp() {
-            if (!c.onClimbable()) return null;
+            if (c.isSleeping() || !c.onClimbable()) return null;
             BlockPos dest = wantedDestination(c);
             return dest != null && dest.getY() > c.getY() + 0.5 ? dest : null;
         }

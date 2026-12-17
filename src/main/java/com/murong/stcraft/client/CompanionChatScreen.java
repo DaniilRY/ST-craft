@@ -2,6 +2,7 @@ package com.murong.stcraft.client;
 
 import com.murong.stcraft.Tuning;
 import com.murong.stcraft.entity.CompanionEntity;
+import com.murong.stcraft.entity.Relation;
 import com.murong.stcraft.network.ChatLine;
 import com.murong.stcraft.network.ChatSendPayload;
 import com.murong.stcraft.network.ChatStatePayload;
@@ -37,6 +38,7 @@ public class CompanionChatScreen extends Screen {
     private EditBox input;
     private Button sendButton;
     private int pingTimer;
+    private int affinity;
 
     public CompanionChatScreen(int entityId, String name, String userName, List<ChatLine> history) {
         super(Component.literal(name));
@@ -44,9 +46,11 @@ public class CompanionChatScreen extends Screen {
         this.npcName = name;
         this.userName = userName;
         this.lines = new ArrayList<>(history);
+        this.affinity = ClientPayloads.getAffinity(entityId);
     }
 
     public int entityId() { return entityId; }
+    public void setAffinity(int value) { affinity = value; }
 
     private int panelW() { return Math.min(width - 20, 460); }
     private int left() { return (width - panelW()) / 2; }
@@ -97,7 +101,7 @@ public class CompanionChatScreen extends Screen {
     private void openSkin() {
         if (minecraft != null && minecraft.level != null
                 && minecraft.level.getEntity(entityId) instanceof CompanionEntity c) {
-            minecraft.setScreen(new CompanionSkinScreen(c));
+            minecraft.setScreen(new CompanionSkinScreen(c, affinity));
         }
     }
 
@@ -239,6 +243,15 @@ public class CompanionChatScreen extends Screen {
             }
         }
         g.drawCenteredString(font, header, width / 2, 12, 0xFFFFFFFF);
+
+        // кружок отношения слева от имени
+        Relation relation = Relation.of(affinity);
+        int dotX = width / 2 - font.width(header) / 2 - 11, dotY = 12;
+        int[] half = {1, 2, 3, 3, 3, 2, 1}; // круг 7x7 по строкам
+        for (int i = 0; i < half.length; i++) g.fill(dotX + 3 - half[i], dotY + i, dotX + 4 + half[i], dotY + i + 1, relation.color);
+        if (mx >= dotX - 2 && mx < dotX + 9 && my >= dotY - 2 && my < dotY + 9) {
+            g.renderTooltip(font, Component.translatable("stcraft.relation.tooltip", relation.title(), affinity), mx, my);
+        }
 
         if (minecraft != null && minecraft.level != null && minecraft.level.getEntity(entityId) instanceof LivingEntity le)
         {

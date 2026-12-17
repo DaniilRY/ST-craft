@@ -26,7 +26,7 @@ import java.util.Iterator;
 import java.util.regex.Pattern;
 
 public record SetSkinPayload(int entityId, String skin, byte[] skinData, boolean slim, boolean child,
-                             boolean invulnerable, boolean attackMobs, boolean respawn) implements CustomPacketPayload
+                             boolean invulnerable, boolean attackMobs, boolean respawn, int affinity) implements CustomPacketPayload
 {
     public static final Type<SetSkinPayload> TYPE = new Type<>(STCraft.id("set_skin"));
 
@@ -47,6 +47,7 @@ public record SetSkinPayload(int entityId, String skin, byte[] skinData, boolean
                         buf.writeBoolean(payload.invulnerable());
                         buf.writeBoolean(payload.attackMobs());
                         buf.writeBoolean(payload.respawn());
+                        buf.writeVarInt(payload.affinity());
                     },
                     buf -> new SetSkinPayload(
                             buf.readVarInt(),
@@ -56,7 +57,8 @@ public record SetSkinPayload(int entityId, String skin, byte[] skinData, boolean
                             buf.readBoolean(),
                             buf.readBoolean(),
                             buf.readBoolean(),
-                            buf.readBoolean()
+                            buf.readBoolean(),
+                            buf.readVarInt()
                     )
             );
 
@@ -95,6 +97,7 @@ public record SetSkinPayload(int entityId, String skin, byte[] skinData, boolean
             c.setFriendlyInvulnerable(p.invulnerable());
             c.setAttackMobs(p.attackMobs());
             c.setRespawnEnabled(p.respawn());
+            c.setAffinity(player, p.affinity());
         });
     }
 

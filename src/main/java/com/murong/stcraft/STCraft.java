@@ -6,19 +6,34 @@ import com.murong.stcraft.entity.CompanionMenu;
 import com.murong.stcraft.entity.Graveyard;
 import com.murong.stcraft.network.*;
 import com.murong.stcraft.tavern.*;
+import net.minecraft.core.BlockPos;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.MobCategory;
 import net.minecraft.world.inventory.MenuType;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.BedBlock;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BedPart;
+import net.minecraft.world.phys.AABB;
 import net.neoforged.neoforge.common.extensions.IMenuTypeExtension;
 import net.neoforged.neoforge.event.RegisterCommandsEvent;
+import net.neoforged.neoforge.event.entity.item.ItemTossEvent;
 import net.neoforged.neoforge.event.entity.EntityAttributeCreationEvent;
+import net.neoforged.neoforge.event.entity.living.LivingDeathEvent;
 import net.neoforged.neoforge.event.entity.living.LivingDropsEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerEvent;
+import net.neoforged.neoforge.event.entity.player.PlayerInteractEvent;
 import net.neoforged.neoforge.event.tick.ServerTickEvent;
 import net.neoforged.neoforge.network.event.RegisterPayloadHandlersEvent;
 import org.slf4j.Logger;
+
+import java.util.List;
 
 import com.mojang.logging.LogUtils;
 
@@ -77,7 +92,7 @@ public class STCraft
         modEventBus.addListener(STCraft::onAttributes);
 
         modEventBus.addListener((RegisterPayloadHandlersEvent e) -> {
-            var r = e.registrar("2"); //1
+            var r = e.registrar("3");
             r.playToServer(SetSkinPayload.TYPE, SetSkinPayload.CODEC, SetSkinPayload::handle);
             r.playToServer(ChatSendPayload.TYPE, ChatSendPayload.CODEC, ChatService::handleSend);
             r.playToClient(OpenChatPayload.TYPE, OpenChatPayload.CODEC, ClientPayloads::handleOpen);
@@ -85,6 +100,7 @@ public class STCraft
             r.playToClient(ChatDeltaPayload.TYPE, ChatDeltaPayload.CODEC, ClientPayloads::handleDelta);
             r.playToServer(ChatStatePayload.TYPE, ChatStatePayload.CODEC, ChatService::handleState);
             r.playToServer(SkinRequestPayload.TYPE, SkinRequestPayload.CODEC, SkinRequestPayload::handle);
+            r.playToClient(AffinityPayload.TYPE, AffinityPayload.CODEC, ClientPayloads::handleAffinity);
             r.playToClient(SkinDataPayload.TYPE, SkinDataPayload.CODEC, ClientPayloads::handleSkin);
         });
 
@@ -101,6 +117,34 @@ public class STCraft
         NeoForge.EVENT_BUS.addListener((LivingDropsEvent e) -> {
             if (e.getSource().getEntity() instanceof CompanionEntity c) e.getDrops().forEach(c::markLoot);
         });
+        NeoForge.EVENT_BUS.addListener((LivingDeathEvent e) -> {
+            if (e.getEntity() instanceof ServerPlayer sp && sp.server != null) {
+                for (ServerLevel lvl : sp.server.getAllLevels()) {
+                    for (CompanionEntity c : lvl.getEntities(COMPANION.get(), LivingEntity::isAlive)) {
+                        c.onPlayerDeath(sp);
+                    }
+                }
+                Graveyard.get(sp.server).onPlayerDeath(sp.getUUID());
+            }
+        });
+        NeoForge.EVENT_BUS.addListener((PlayerInteractEvent.RightClickBlock e) -> {
+            if (e.getEntity().isSecondaryUseActive()) return;
+            Level level = e.getLevel();
+            BlockPos pos = e.getPos();
+            BlockState state = level.getBlockState(pos);
+            if (!(state.getBlock() instanceof BedBlock) || !state.getValue(BedBlock.OCCUPIED)) return;
+            BlockPos head = state.getValue(BedBlock.PART) == BedPart.HEAD
+                    ? pos : pos.relative(state.getValue(BedBlock.FACING));
+            List<CompanionEntity> sleeping = level.getEntitiesOfClass(CompanionEntity.class, new AABB(head).inflate(1.0),
+                    c -> c.isSleeping() && head.equals(c.getSleepingPos().orElse(null)));
+            if (!sleeping.isEmpty()) {
+                if (!level.isClientSide) sleeping.forEach(CompanionEntity::wake);
+                e.setCancellationResult(InteractionResult.sidedSuccess(level.isClientSide));
+                e.setCanceled(true);
+            }
+        });
+        NeoForge.EVENT_BUS.addListener(ChatService::handleMention);
+        NeoForge.EVENT_BUS.addListener((ItemTossEvent e) -> CompanionEntity.markGift(e.getPlayer(), e.getEntity()));
         NeoForge.EVENT_BUS.addListener((ServerTickEvent.Post e) -> {
             MinecraftServer s = e.getServer();
             if (s.getTickCount() % 20 == 0) Graveyard.get(s).tick(s);

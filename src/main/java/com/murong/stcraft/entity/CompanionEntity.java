@@ -2,12 +2,15 @@ package com.murong.stcraft.entity;
 
 import com.murong.stcraft.Config;
 import com.murong.stcraft.Tuning;
+import com.murong.stcraft.network.AffinityPayload;
 import com.murong.stcraft.network.ChatLine;
+import net.neoforged.neoforge.network.PacketDistributor;
 import com.murong.stcraft.tavern.ChatService;
 import net.minecraft.ChatFormatting;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.Holder;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
@@ -108,6 +111,166 @@ public class CompanionEntity extends PathfinderMob
     private int goHomeTicks;
 
     private int talkTicks;
+    private int noSleepUntil;
+    private BlockPos sleepTarget;
+
+    // отношение к игрокам: своё для каждого
+    private final Map<UUID, Integer> affinity = new HashMap<>();
+    private final Map<UUID, Long> lastHit = new HashMap<>();
+    private final Map<UUID, Long> grudge = new HashMap<>(); // с какого игрового времени отсчитывается остывание враждебности
+    private final Set<UUID> aggro = new HashSet<>();         // на кого сейчас агрится при отношении -10
+    private final Map<UUID, int[]> daily = new HashMap<>(); // {день, прибавка за общение, за подарки}
+    private static final int CHAT_PER_DAY = 2, GIFT_PER_DAY = 3;
+    private static final String GIFT_FOR = "stcraftGiftFor", GIFT_COUNTED = "stcraftGiftCounted";
+
+    public int getAffinity(UUID player) { return affinity.getOrDefault(player, 0); }
+    public Relation relation(UUID player) { return Relation.of(getAffinity(player)); }
+
+    public void changeAffinity(ServerPlayer p, int delta) {
+        UUID id = p.getUUID();
+        int old = getAffinity(id);
+        int now = Math.max(Relation.MIN, Math.min(Relation.MAX, old + delta));
+        if (delta < 0) {
+            if (now < Relation.WARY_FLOOR) grudge.put(id, level().getGameTime()); // новая обида: отсчёт заново
+            if (now <= Relation.MIN) aggro.add(id);
+        }
+        if (now > Relation.MIN) {
+            aggro.remove(id);
+            if (getTarget() == p) setTarget(null);
+        }
+        if (now >= Relation.WARY_FLOOR) grudge.remove(id);
+        if (now == old) return;
+        if (now == 0) affinity.remove(id);
+        else affinity.put(id, now);
+        PacketDistributor.sendToPlayer(p, new AffinityPayload(getId(), now));
+        if (Relation.of(now) == Relation.HOSTILE && isFollowing() && id.equals(followTarget)) release();
+    }
+
+    public void setAffinity(ServerPlayer p, int value) {
+        UUID id = p.getUUID();
+        int old = getAffinity(id);
+        int now = Math.max(Relation.MIN, Math.min(Relation.MAX, value));
+        if (now == old) return;
+        if (now == 0) affinity.remove(id);
+        else affinity.put(id, now);
+        if (now < Relation.WARY_FLOOR) grudge.put(id, level().getGameTime());
+        else grudge.remove(id);
+        if (now <= Relation.MIN) {
+            aggro.add(id);
+        } else {
+            aggro.remove(id);
+            if (getTarget() == p) setTarget(null);
+        }
+        PacketDistributor.sendToPlayer(p, new AffinityPayload(getId(), now));
+        if (Relation.of(now) == Relation.HOSTILE && isFollowing() && id.equals(followTarget)) release();
+    }
+
+    /** Прибавка за общение или подарок ограничена в день, чтобы отношение нельзя было накрутить. */
+    private void gain(ServerPlayer p, int amount, int slot, int limit) {
+        int day = (int) (level().getGameTime() / 24000L);
+        int[] d = daily.computeIfAbsent(p.getUUID(), k -> new int[]{day, 0, 0});
+        if (d[0] != day) { d[0] = day; d[1] = 0; d[2] = 0; }
+        int add = Math.min(amount, limit - d[slot]);
+        if (add <= 0) return;
+        d[slot] += add;
+        changeAffinity(p, add);
+    }
+
+    /** Враждебность со временем спадает до неприязни (-6): +1 за каждые FORGIVE_TICKS. */
+    private void forgive() {
+        if (!(level() instanceof ServerLevel sl)) return;
+        long time = level().getGameTime();
+        for (UUID id : List.copyOf(affinity.keySet())) {
+            int value = getAffinity(id);
+            if (value >= Relation.WARY_FLOOR) {
+                grudge.remove(id);
+                aggro.remove(id);
+                continue;
+            }
+            long since = grudge.computeIfAbsent(id, k -> time);
+            int steps = (int) Math.min(Relation.WARY_FLOOR - value, (time - since) / FORGIVE_TICKS);
+            if (steps <= 0) continue;
+            grudge.put(id, since + (long) steps * FORGIVE_TICKS);
+            ServerPlayer p = sl.getServer().getPlayerList().getPlayer(id);
+            if (p != null) changeAffinity(p, steps);
+            else {
+                int next = value + steps;
+                affinity.put(id, next);
+                if (next > Relation.MIN) aggro.remove(id);
+                if (next >= Relation.WARY_FLOOR) grudge.remove(id);
+            }
+        }
+    }
+
+    /** Нападает ли он на этого игрока (только при отношении -10, пока не разагрится). */
+    public boolean isEnemy(LivingEntity e) {
+        return e instanceof Player p && !p.isCreative() && !p.isSpectator()
+                && getAffinity(p.getUUID()) <= Relation.MIN && aggro.contains(p.getUUID());
+    }
+
+    /** После смерти игрока персонаж разагривается. */
+    public void onPlayerDeath(ServerPlayer p) {
+        aggro.remove(p.getUUID());
+        if (getTarget() == p) setTarget(null);
+    }
+
+    @Override
+    public boolean killedEntity(ServerLevel level, LivingEntity victim) {
+        if (victim instanceof ServerPlayer p) onPlayerDeath(p);
+        return super.killedEntity(level, victim);
+    }
+
+    public void chatReaction(ServerPlayer p, boolean good) {
+        if (good) gain(p, 1, 1, CHAT_PER_DAY);
+        else changeAffinity(p, -1);
+    }
+
+    private static int giftValue(ItemStack s) {
+        if (s.is(Items.ROTTEN_FLESH) || s.is(Items.SPIDER_EYE) || s.is(Items.POISONOUS_POTATO) || s.is(Items.PUFFERFISH)) return 0;
+        if (s.is(Items.DIAMOND) || s.is(Items.EMERALD) || s.is(Items.GOLD_INGOT) || s.is(Items.NETHERITE_INGOT)
+                || s.getRarity() != Rarity.COMMON) return 2;
+        return s.has(DataComponents.FOOD) || slotFor(s) != null ? 1 : 0;
+    }
+
+    private void rewardGift(ItemEntity ie) {
+        if (!isGiftForMe(ie) || ie.getPersistentData().getBoolean(GIFT_COUNTED)) return;
+        if (!(ie.getOwner() instanceof ServerPlayer sp)) return;
+        ie.getPersistentData().putBoolean(GIFT_COUNTED, true);
+        int value = giftValue(ie.getItem());
+        if (value > 0) gain(sp, value, 2, GIFT_PER_DAY);
+    }
+
+    private boolean isGiftForMe(ItemEntity ie) {
+        return ie.getPersistentData().hasUUID(GIFT_FOR) && ie.getPersistentData().getUUID(GIFT_FOR).equals(getUUID());
+    }
+
+    /** Игрок бросил вещь: если он смотрит на персонажа рядом, это подарок именно ему. */
+    public static void markGift(Player player, ItemEntity item) {
+        if (player.level().isClientSide) return;
+        Vec3 look = player.getViewVector(1.0F).multiply(1, 0, 1).normalize();
+        CompanionEntity best = null;
+        double bestDot = 0.8; // примерно 37 градусов в каждую сторону
+        for (CompanionEntity c : player.level().getEntitiesOfClass(CompanionEntity.class,
+                player.getBoundingBox().inflate(GIFT_ADDRESS_RANGE))) {
+            if (c.distanceToSqr(player) > GIFT_ADDRESS_RANGE * GIFT_ADDRESS_RANGE || !player.hasLineOfSight(c)) continue;
+            double dot = look.dot(c.position().subtract(player.position()).multiply(1, 0, 1).normalize());
+            if (dot > bestDot) { bestDot = dot; best = c; }
+        }
+        if (best != null) item.getPersistentData().putUUID(GIFT_FOR, best.getUUID());
+    }
+
+    public BlockPos getSpot() { return spot; }
+    public BlockPos getSleepTarget() { return sleepTarget; }
+    public void setSleepTarget(BlockPos pos) { sleepTarget = pos; }
+    public boolean mayTrySleep() { return tickCount >= noSleepUntil; }
+
+    /** Разбудить и некоторое время не укладываться снова. */
+    public void wake() {
+        if (isSleeping()) {
+            stopSleeping();
+            noSleepUntil = tickCount + 600;
+        }
+    }
     private int otherLevelChecks;
     private int hurtCooldown;
 
@@ -139,7 +302,7 @@ public class CompanionEntity extends PathfinderMob
     public boolean isShooting() { return entityData.get(SHOOTING); }
     public void setShooting(boolean b) { entityData.set(SHOOTING, b); }
 
-    private boolean isInSpotLevel()
+    public boolean isInSpotLevel()
     {
         return spotDim == null || spotDim.equals(level().dimension().location());
     }
@@ -147,6 +310,7 @@ public class CompanionEntity extends PathfinderMob
     /** По просьбе игрока: через 3 секунды телепортируется домой. */
     public void goHome()
     {
+        wake();
         followTarget = null;
         entityData.set(MODE, FREE);
         goHomeTicks = 60;
@@ -155,6 +319,7 @@ public class CompanionEntity extends PathfinderMob
 
     public void follow(UUID player)
     {
+        wake();
         followTarget = player;
         entityData.set(MODE, FOLLOW);
         goHomeTicks = 0;
@@ -164,6 +329,7 @@ public class CompanionEntity extends PathfinderMob
 
     public void stay()
     {
+        wake();
         followTarget = null;
         entityData.set(MODE, STAY);
         goHomeTicks = 0;
@@ -175,6 +341,7 @@ public class CompanionEntity extends PathfinderMob
     }
 
     public void release() {
+        wake();
         followTarget = null;
         entityData.set(MODE, FREE);
         goHomeTicks = 0;
@@ -184,7 +351,10 @@ public class CompanionEntity extends PathfinderMob
     }
 
     public boolean isTalking() { return talkTicks > 0; }
-    public void setTalking(boolean open) { talkTicks = open ? 60 : 0; }
+    public void setTalking(boolean open) {
+        if (open) wake();
+        talkTicks = open ? 60 : 0;
+    }
 
     public CompanionEntity(EntityType<? extends CompanionEntity> type, Level level)
     {
@@ -212,23 +382,23 @@ public class CompanionEntity extends PathfinderMob
         goalSelector.addGoal(0, new FloatGoal(this));
         goalSelector.addGoal(0, new CompanionGoals.Escape(this, 1.4));
         goalSelector.addGoal(1, new CompanionGoals.Ranged(this));
-        //goalSelector.addGoal(1, new CompanionGoals.Climb(this));
         goalSelector.addGoal(1, new CompanionGoals.Climb(this, passages));
         goalSelector.addGoal(2, new CompanionGoals.Melee(this));
         goalSelector.addGoal(3, new CompanionGoals.Talk(this));
-        //goalSelector.addGoal(4, new CompanionGoals.OpenPassages(this));
         goalSelector.addGoal(4, passages);
         goalSelector.addGoal(4, new CompanionGoals.Fetch(this));
-        goalSelector.addGoal(5, new CompanionGoals.Follow(this));
-        goalSelector.addGoal(6, new OpenDoorGoal(this, true));
-        goalSelector.addGoal(7, new CompanionGoals.ReturnHome(this, 1.0));
-        goalSelector.addGoal(8, new CompanionGoals.Stroll(this, 0.8));
-        goalSelector.addGoal(9, new LookAtPlayerGoal(this, Player.class, 8.0F));
-        goalSelector.addGoal(10, new RandomLookAroundGoal(this));
+        goalSelector.addGoal(5, new CompanionGoals.Sleep(this));
+        goalSelector.addGoal(6, new CompanionGoals.Follow(this));
+        goalSelector.addGoal(7, new OpenDoorGoal(this, true));
+        goalSelector.addGoal(8, new CompanionGoals.ReturnHome(this, 1.0));
+        goalSelector.addGoal(9, new CompanionGoals.Stroll(this, 0.8));
+        goalSelector.addGoal(10, new LookAtPlayerGoal(this, Player.class, 8.0F));
+        goalSelector.addGoal(11, new RandomLookAroundGoal(this));
 
         targetSelector.addGoal(1, new HurtByTargetGoal(this, Player.class, CompanionEntity.class));
         targetSelector.addGoal(2, new CompanionGoals.DefendFriends(this));
         targetSelector.addGoal(3, new CompanionGoals.AttackHostiles(this));
+        targetSelector.addGoal(4, new CompanionGoals.AttackEnemies(this));
     }
 
     private final Map<UUID, List<ChatLine>> histories = new HashMap<>();
@@ -325,6 +495,18 @@ public class CompanionEntity extends PathfinderMob
         }
         tag.put("Chats", chats);
 
+        CompoundTag relations = new CompoundTag();
+        affinity.forEach((id, v) -> relations.putInt(id.toString(), v));
+        tag.put("Affinity", relations);
+
+        CompoundTag grudges = new CompoundTag();
+        grudge.forEach((id, v) -> grudges.putLong(id.toString(), v));
+        tag.put("Grudge", grudges);
+
+        ListTag aggroTag = new ListTag();
+        for (UUID id : aggro) aggroTag.add(StringTag.valueOf(id.toString()));
+        tag.put("Aggro", aggroTag);
+
         CompoundTag inv = new CompoundTag();
         ContainerHelper.saveAllItems(inv, inventory.getItems(), registryAccess());
         tag.put("Inventory", inv);
@@ -356,6 +538,17 @@ public class CompanionEntity extends PathfinderMob
         entityData.set(RESPAWN, !tag.contains("Respawn") || tag.getBoolean("Respawn"));
 
         if (tag.contains("HomeDim")) homeDim = ResourceLocation.parse(tag.getString("HomeDim"));
+
+        affinity.clear();
+        CompoundTag relations = tag.getCompound("Affinity");
+        for (String key : relations.getAllKeys()) affinity.put(UUID.fromString(key), relations.getInt(key));
+
+        grudge.clear();
+        CompoundTag grudges = tag.getCompound("Grudge");
+        for (String key : grudges.getAllKeys()) grudge.put(UUID.fromString(key), grudges.getLong(key));
+
+        aggro.clear();
+        for (Tag t : tag.getList("Aggro", Tag.TAG_STRING)) aggro.add(UUID.fromString(t.getAsString()));
 
         histories.clear();
         CompoundTag chats = tag.getCompound("Chats");
@@ -420,7 +613,8 @@ public class CompanionEntity extends PathfinderMob
         else if (tickCount % 40 == 0 && getHealth() < getMaxHealth()) heal(1.0F);
         if (tickCount % 20 == 0) updateRestriction();
         if (tickCount % 10 == 0) modeTick();
-        if (tickCount % 5 == 0) scanForGifts();
+        if (tickCount % 100 == 0) forgive();
+        if (tickCount % 5 == 0 && !isSleeping()) scanForGifts();
     }
 
     /** Идёт за игроком: гуляет только возле дома; следует: ограничение снято. */
@@ -488,6 +682,7 @@ public class CompanionEntity extends PathfinderMob
         spotDim = homeDim;
         setTarget(null);
         getNavigation().stop();
+        if (isSleeping()) stopSleeping();
         target.getChunkAt(home);     // подгрузить чанк дома, если игрока там нет
         teleportTo(target, home.getX() + 0.5, home.getY(), home.getZ() + 0.5, Set.of(), getYRot(), getXRot());
     }
@@ -495,6 +690,7 @@ public class CompanionEntity extends PathfinderMob
     public void teleportNear(ServerPlayer p) {
         ServerLevel target = p.serverLevel();
         getNavigation().stop();
+        if (isSleeping()) stopSleeping();
         for (int i = 0; i < 12; i++) {
             double x = p.getX() + getRandom().nextIntBetweenInclusive(-3, 3);
             double y = p.getY() + getRandom().nextIntBetweenInclusive(-1, 1);
@@ -568,6 +764,7 @@ public class CompanionEntity extends PathfinderMob
         ItemStack s = ie.getItem();
         boolean thrown = ie.getOwner() instanceof Player;
         if (!thrown && !loot.contains(ie.getUUID())) return false;
+        if (ie.getPersistentData().hasUUID(GIFT_FOR) && !isGiftForMe(ie)) return false; // подарок другому
         if (thrown && slotFor(s) != null) return closestToItem(ie);
         return inventory.canAddItem(s) && closestToItem(ie);
     }
@@ -589,7 +786,8 @@ public class CompanionEntity extends PathfinderMob
         double bestDist = Double.MAX_VALUE;
         for (ItemEntity ie : level().getEntitiesOfClass(ItemEntity.class,
                 getBoundingBox().inflate(range * 2, 2, range * 2))) {
-            double limit = ie.getOwner() instanceof Player ? range : range * 2; // свой дроп замечает дальше
+            // за подарком и своим дропом идёт, а просто брошенное берёт только совсем рядом
+            double limit = ie.getOwner() instanceof Player && !isGiftForMe(ie) ? PICKUP_NEAR : range;
             double d = distanceToSqr(ie);
             if (d > limit * limit || !wants(ie)) continue;
             if (d < bestDist) { bestDist = d; best = ie; }
@@ -615,6 +813,7 @@ public class CompanionEntity extends PathfinderMob
         int before = stack.getCount();
         ItemStack rest = inventory.addItem(stack.copy());
         if (rest.getCount() >= before) return false;
+        rewardGift(ie);
         take(ie, before - rest.getCount());
         if (rest.isEmpty()) {
             ie.discard();
@@ -632,19 +831,14 @@ public class CompanionEntity extends PathfinderMob
 
         ItemStack one = stack.copyWithCount(1);
         ItemStack old = getItemBySlot(slot).copy();
+        rewardGift(ie);
         stack.shrink(1);
         if (stack.isEmpty()) ie.discard();
 
         setItemSlot(slot, one);
         setDropChance(slot, 1.0F); // при смерти выпадает всё, что дал игрок
-        if (giver instanceof ServerPlayer sp) {
-            sp.displayClientMessage(Component.translatable("stcraft.msg.equip", getName(), one.getHoverName()), true);
-        }
         if (!old.isEmpty()) {
             dropToward(old, giver);
-            if (giver instanceof ServerPlayer sp) {
-                sp.displayClientMessage(Component.translatable("stcraft.msg.return", getName(), old.getHoverName()), false);
-            }
         }
         return true;
     }
@@ -708,12 +902,6 @@ public class CompanionEntity extends PathfinderMob
             dropToward(out, to);
         }
 
-        if (total > 0) {
-            Component label = total > 1
-                    ? sample.getHoverName().copy().append(" x" + total)
-                    : sample.getHoverName();
-            to.displayClientMessage(Component.translatable("stcraft.msg.return", getName(), label), false);
-        }
         return total;
     }
 
@@ -953,13 +1141,22 @@ public class CompanionEntity extends PathfinderMob
 
     @Override
     public boolean canAttack(LivingEntity target) {
-        if (target instanceof Player || target instanceof CompanionEntity) return false;
+        if (target instanceof Player) return isEnemy(target) && super.canAttack(target); // только на врага
+        if (target instanceof CompanionEntity) return false;
         if (target instanceof OwnableEntity o && o.getOwnerUUID() != null) return false; // питомцы
         return super.canAttack(target);
     }
 
     @Override
     public boolean hurt(DamageSource source, float amount) {
+        // удар игрока портит отношение (не чаще раза в 2 секунды), даже если персонаж неуязвим
+        if (!level().isClientSide && amount > 0 && source.getEntity() instanceof ServerPlayer sp) {
+            long now = level().getGameTime();
+            if (now - lastHit.getOrDefault(sp.getUUID(), -40L) >= 40) {
+                lastHit.put(sp.getUUID(), now);
+                changeAffinity(sp, -1);
+            }
+        }
         if (isFriendlyInvulnerable() && !source.is(DamageTypeTags.BYPASSES_INVULNERABILITY)) {
             Entity attacker = source.getEntity();
             if (attacker instanceof Player || attacker instanceof CompanionEntity) return false;
@@ -975,6 +1172,8 @@ public class CompanionEntity extends PathfinderMob
         Component deathMessage = first ? getCombatTracker().getDeathMessage() : null;
         super.die(source);
         if (!first || !(level() instanceof ServerLevel sl)) return;
+
+        if (source.getEntity() instanceof ServerPlayer killer) changeAffinity(killer, -3);
 
         MinecraftServer server = sl.getServer();
         boolean respawn = isRespawnEnabled();

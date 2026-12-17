@@ -7,6 +7,6 @@ public final class ClientHooks {
     private ClientHooks() {}
 
     public static void openSkinScreen(CompanionEntity e) {
-        Minecraft.getInstance().setScreen(new CompanionSkinScreen(e));
+        Minecraft.getInstance().setScreen(new CompanionSkinScreen(e, ClientPayloads.getAffinity(e.getId())));
     }
 }

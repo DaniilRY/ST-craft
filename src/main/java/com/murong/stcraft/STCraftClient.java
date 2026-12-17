@@ -1,5 +1,6 @@
 package com.murong.stcraft;
 
+import com.murong.stcraft.client.ClientPayloads;
 import com.murong.stcraft.client.CompanionRenderer;
 import com.murong.stcraft.client.SkinCache;
 import net.neoforged.api.distmarker.Dist;
@@ -18,7 +19,10 @@ public class STCraftClient {
     public STCraftClient(IEventBus modBus) {
         modBus.addListener(STCraftClient::onRenderers);
         modBus.addListener((RegisterMenuScreensEvent e) -> e.register(STCraft.COMPANION_MENU.get(), CompanionInventoryScreen::new));
-        NeoForge.EVENT_BUS.addListener((ClientPlayerNetworkEvent.LoggingOut e) -> SkinCache.reset());
+        NeoForge.EVENT_BUS.addListener((ClientPlayerNetworkEvent.LoggingOut e) -> {
+            SkinCache.reset();
+            ClientPayloads.reset();
+        });
     }
 
     private static void onRenderers(EntityRenderersEvent.RegisterRenderers event) {
