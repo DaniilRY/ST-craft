@@ -17,5 +17,6 @@ public record TavernCharacter(
         int depthPromptDepth,
         String depthPromptRole,
         String world,
-        List<Lorebook.Entry> embeddedBook
+        List<Lorebook.Entry> embeddedBook,
+        String activeChat
 ) {}

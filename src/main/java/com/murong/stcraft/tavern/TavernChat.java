@@ -1,0 +1,268 @@
+package com.murong.stcraft.tavern;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.murong.stcraft.network.ChatLine;
+
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+
+/** Представление .jsonl-файла чата SillyTavern (заголовок chat_metadata + массив реплик). */
+public final class TavernChat
+{
+    private final JsonObject header;
+    private final List<JsonObject> messages;
+
+    public TavernChat(JsonObject header, List<JsonObject> messages)
+    {
+        this.header = header;
+        this.messages = messages;
+    }
+
+    public static TavernChat parse(JsonElement json)
+    {
+        if (json == null || !json.isJsonArray() || json.getAsJsonArray().isEmpty()) {
+            return new TavernChat(defaultHeader(), new ArrayList<>());
+        }
+        JsonArray arr = json.getAsJsonArray();
+        List<JsonObject> msgs = new ArrayList<>(arr.size());
+        JsonObject hdr = null;
+
+        for (int i = 0; i < arr.size(); i++) {
+            JsonElement el = arr.get(i);
+            if (!el.isJsonObject()) continue;
+            JsonObject obj = el.getAsJsonObject();
+            if (i == 0 && (obj.has("chat_metadata") || !obj.has("mes"))) {
+                hdr = ensureIntegrity(obj.deepCopy());
+            } else {
+                msgs.add(obj.deepCopy());
+            }
+        }
+        if (hdr == null) hdr = defaultHeader();
+        return new TavernChat(hdr, msgs);
+    }
+
+    private static JsonObject defaultHeader()
+    {
+        JsonObject h = new JsonObject();
+        JsonObject meta = new JsonObject();
+        meta.addProperty("integrity", UUID.randomUUID().toString());
+        h.add("chat_metadata", meta);
+        h.addProperty("user_name", "unused");
+        h.addProperty("character_name", "unused");
+        return h;
+    }
+
+    private static JsonObject ensureIntegrity(JsonObject hdr)
+    {
+        JsonObject meta = hdr.has("chat_metadata") && hdr.get("chat_metadata").isJsonObject()
+                ? hdr.getAsJsonObject("chat_metadata")
+                : new JsonObject();
+        if (!meta.has("integrity") || !meta.get("integrity").isJsonPrimitive()
+                || meta.get("integrity").getAsString().isBlank()) {
+            meta.addProperty("integrity", UUID.randomUUID().toString());
+        }
+        hdr.add("chat_metadata", meta);
+        return hdr;
+    }
+
+    public JsonArray toJsonArray()
+    {
+        JsonArray arr = new JsonArray();
+        arr.add(header);
+        for (JsonObject m : messages) arr.add(m);
+        return arr;
+    }
+
+    public List<ChatLine> toChatLines()
+    {
+        List<ChatLine> out = new ArrayList<>(messages.size());
+        if (header.has("chat_metadata") && header.get("chat_metadata").isJsonObject()) {
+            readNotices(header.getAsJsonObject("chat_metadata"), out);
+        }
+        for (JsonObject m : messages) {
+            if (bool(m, "is_system", false)) continue;
+            boolean isUser = bool(m, "is_user", false);
+            out.add(new ChatLine(isUser ? ChatLine.PLAYER : ChatLine.COMPANION, str(m, "mes")));
+            if (m.has("extra") && m.get("extra").isJsonObject()) {
+                readNotices(m.getAsJsonObject("extra"), out);
+            }
+        }
+        return out;
+    }
+
+    private static void readNotices(JsonObject container, List<ChatLine> out)
+    {
+        if (!container.has("stcraft_notices") || !container.get("stcraft_notices").isJsonArray()) return;
+        for (JsonElement el : container.getAsJsonArray("stcraft_notices")) {
+            if (!el.isJsonObject()) continue;
+            JsonObject n = el.getAsJsonObject();
+            String key = str(n, "key");
+            if (key.isBlank()) continue;
+            int role = n.has("role") && n.get("role").isJsonPrimitive() ? n.get("role").getAsInt() : ChatLine.SYSTEM;
+            List<String> args = new ArrayList<>();
+            if (n.has("args") && n.get("args").isJsonArray()) {
+                for (JsonElement a : n.getAsJsonArray("args")) {
+                    if (a.isJsonPrimitive()) args.add(a.getAsString());
+                }
+            }
+            out.add(new ChatLine(role, key, args));
+        }
+    }
+
+    /** Прикрепляет системную пометку мода (например, смену режима следования) к текущей реплике в extra, не засоряя веб-чат Таверны. */
+    public void appendNotice(ChatLine line)
+    {
+        if (line == null || (line.role() != ChatLine.SYSTEM && line.role() != ChatLine.INFO)) return;
+        JsonObject target;
+        if (!messages.isEmpty()) {
+            JsonObject last = messages.get(messages.size() - 1);
+            if (!last.has("extra") || !last.get("extra").isJsonObject()) {
+                last.add("extra", new JsonObject());
+            }
+            target = last.getAsJsonObject("extra");
+        } else {
+            if (!header.has("chat_metadata") || !header.get("chat_metadata").isJsonObject()) {
+                header.add("chat_metadata", new JsonObject());
+            }
+            target = header.getAsJsonObject("chat_metadata");
+        }
+        JsonArray arr = target.has("stcraft_notices") && target.get("stcraft_notices").isJsonArray()
+                ? target.getAsJsonArray("stcraft_notices")
+                : new JsonArray();
+        JsonObject n = new JsonObject();
+        n.addProperty("role", line.role());
+        n.addProperty("key", line.text());
+        if (!line.args().isEmpty()) {
+            JsonArray a = new JsonArray();
+            for (String s : line.args()) a.add(s);
+            n.add("args", a);
+        }
+        arr.add(n);
+        target.add("stcraft_notices", arr);
+    }
+
+    public List<ChatLine> recentChatLines(int limit)
+    {
+        List<ChatLine> all = toChatLines();
+        if (limit <= 0 || all.size() <= limit) return all;
+        return List.copyOf(all.subList(all.size() - limit, all.size()));
+    }
+
+    public boolean isEmpty()
+    {
+        for (JsonObject m : messages) {
+            if (!bool(m, "is_system", false)) return false;
+        }
+        return true;
+    }
+
+    public boolean hasPlayerMessage()
+    {
+        for (JsonObject m : messages) {
+            if (!bool(m, "is_system", false) && bool(m, "is_user", false)) return true;
+        }
+        return false;
+    }
+
+    private static String nowIso()
+    {
+        return Instant.now().truncatedTo(ChronoUnit.MILLIS).toString();
+    }
+
+    public void appendUser(Persona persona, String text)
+    {
+        JsonObject m = new JsonObject();
+        m.addProperty("name", persona.name());
+        m.addProperty("is_user", true);
+        m.addProperty("is_system", false);
+        m.addProperty("send_date", nowIso());
+        m.addProperty("mes", text);
+        m.add("extra", new JsonObject());
+        if (persona.avatar() != null && !persona.avatar().isBlank()) {
+            String encoded = URLEncoder.encode(persona.avatar(), StandardCharsets.UTF_8).replace("+", "%20");
+            m.addProperty("force_avatar", "/thumbnail?type=persona&file=" + encoded);
+        }
+        messages.add(m);
+    }
+
+    public void appendCompanion(String charName, String text, String api, String model)
+    {
+        String now = nowIso();
+        JsonObject extra = new JsonObject();
+        if (api != null && !api.isBlank()) extra.addProperty("api", api);
+        if (model != null && !model.isBlank()) extra.addProperty("model", model);
+
+        JsonObject m = new JsonObject();
+        m.addProperty("name", charName);
+        m.addProperty("is_user", false);
+        m.addProperty("is_system", false);
+        m.addProperty("send_date", now);
+        m.addProperty("mes", text);
+
+        JsonArray swipes = new JsonArray();
+        swipes.add(text);
+        m.add("swipes", swipes);
+        m.addProperty("swipe_id", 0);
+
+        JsonArray swipeInfo = new JsonArray();
+        JsonObject si = new JsonObject();
+        si.addProperty("send_date", now);
+        si.add("extra", extra.deepCopy());
+        swipeInfo.add(si);
+        m.add("swipe_info", swipeInfo);
+
+        m.add("extra", extra);
+        messages.add(m);
+    }
+
+    /** Удаляет последнюю видимую реплику диалога (игрока или персонажа). */
+    public boolean removeLastDialogueMessage()
+    {
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            JsonObject m = messages.get(i);
+            if (!bool(m, "is_system", false)) {
+                messages.remove(i);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Если последняя видимая реплика принадлежит персонажу, удаляет её перед перегенерацией. */
+    public boolean removeTrailingCompanionMessage()
+    {
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            JsonObject m = messages.get(i);
+            if (bool(m, "is_system", false)) continue;
+            if (!bool(m, "is_user", false)) {
+                messages.remove(i);
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    private static String str(JsonObject o, String k)
+    {
+        JsonElement e = o.get(k);
+        return e != null && e.isJsonPrimitive() ? e.getAsString() : "";
+    }
+
+    private static boolean bool(JsonObject o, String k, boolean def)
+    {
+        JsonElement e = o.get(k);
+        if (e == null || !e.isJsonPrimitive()) return def;
+        var p = e.getAsJsonPrimitive();
+        if (p.isBoolean()) return p.getAsBoolean();
+        if (p.isNumber()) return p.getAsInt() != 0;
+        return Boolean.parseBoolean(p.getAsString());
+    }
+}

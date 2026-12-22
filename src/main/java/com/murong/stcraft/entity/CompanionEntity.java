@@ -52,6 +52,7 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.pathfinder.PathType;
+import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.*;
@@ -401,17 +402,46 @@ public class CompanionEntity extends PathfinderMob
         targetSelector.addGoal(4, new CompanionGoals.AttackEnemies(this));
     }
 
-    private final Map<UUID, List<ChatLine>> histories = new HashMap<>();
+    private final Map<UUID, String> chatFiles = new HashMap<>();
+    private final Map<UUID, List<ChatLine>> legacyHistories = new HashMap<>();
     private boolean busy;
 
-    public List<ChatLine> history(UUID player) {
-        return histories.computeIfAbsent(player, k -> new ArrayList<>());
+    public String getOrCreateChatFile(ServerPlayer sp) {
+        return chatFiles.computeIfAbsent(sp.getUUID(), k -> buildChatFileName(sp));
     }
 
-    public void addHistory(UUID player, ChatLine l) {
-        List<ChatLine> h = history(player);
-        h.add(l);
-        while (h.size() > Tuning.HISTORY_MAX) h.remove(0);
+    public List<ChatLine> peekLegacyHistory(UUID player) {
+        List<ChatLine> h = legacyHistories.get(player);
+        return h == null || h.isEmpty() ? List.of() : List.copyOf(h);
+    }
+
+    public void clearLegacyHistory(UUID player) {
+        legacyHistories.remove(player);
+    }
+
+    private static String buildChatFileName(ServerPlayer sp) {
+        String world = "";
+        MinecraftServer srv = sp.server;
+        if (srv != null) {
+            var root = srv.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize().getFileName();
+            if (root != null) world = root.toString();
+            if (world.isBlank() || world.equals(".")) {
+                world = srv.getWorldData().getLevelName();
+            }
+        }
+        String cleanWorld = sanitizeFilePart(world, "World", 60);
+        String cleanPlayer = sanitizeFilePart(sp.getGameProfile().getName(), sp.getStringUUID(), 40);
+        return "MC - " + cleanWorld + " - " + cleanPlayer;
+    }
+
+    private static String sanitizeFilePart(String s, String fallback, int maxLen) {
+        if (s == null) return fallback;
+        String c = s.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_")
+                .replaceAll("\\s+", " ")
+                .trim();
+        while (c.endsWith(".")) c = c.substring(0, c.length() - 1).trim();
+        if (c.isEmpty()) return fallback;
+        return c.length() > maxLen ? c.substring(0, maxLen).trim() : c;
     }
 
     public boolean isBusy() { return busy; }
@@ -473,27 +503,36 @@ public class CompanionEntity extends PathfinderMob
         if (homeDim != null) tag.putString("HomeDim", homeDim.toString());
         if (followTarget != null) tag.putUUID("Follow", followTarget);
 
-        CompoundTag chats = new CompoundTag();
-        for (var e : histories.entrySet())
-        {
-            ListTag list = new ListTag();
-            for (ChatLine l : e.getValue())
-            {
-                CompoundTag t = new CompoundTag();
-                t.putInt("r", l.role());
-                t.putString("t", l.text());
+        CompoundTag files = new CompoundTag();
+        chatFiles.forEach((id, name) -> {
+            if (name != null && !name.isBlank()) files.putString(id.toString(), name);
+        });
+        tag.put("ChatFiles", files);
 
-                if (!l.args().isEmpty())
+        if (!legacyHistories.isEmpty())
+        {
+            CompoundTag chats = new CompoundTag();
+            for (var e : legacyHistories.entrySet())
+            {
+                ListTag list = new ListTag();
+                for (ChatLine l : e.getValue())
                 {
-                    ListTag a = new ListTag();
-                    for (String s : l.args()) a.add(StringTag.valueOf(s));
-                    t.put("a", a);
+                    CompoundTag t = new CompoundTag();
+                    t.putInt("r", l.role());
+                    t.putString("t", l.text());
+
+                    if (!l.args().isEmpty())
+                    {
+                        ListTag a = new ListTag();
+                        for (String s : l.args()) a.add(StringTag.valueOf(s));
+                        t.put("a", a);
+                    }
+                    list.add(t);
                 }
-                list.add(t);
+                chats.put(e.getKey().toString(), list);
             }
-            chats.put(e.getKey().toString(), list);
+            tag.put("Chats", chats);
         }
-        tag.put("Chats", chats);
 
         CompoundTag relations = new CompoundTag();
         affinity.forEach((id, v) -> relations.putInt(id.toString(), v));
@@ -550,20 +589,31 @@ public class CompanionEntity extends PathfinderMob
         aggro.clear();
         for (Tag t : tag.getList("Aggro", Tag.TAG_STRING)) aggro.add(UUID.fromString(t.getAsString()));
 
-        histories.clear();
-        CompoundTag chats = tag.getCompound("Chats");
-        for (String key : chats.getAllKeys())
+        chatFiles.clear();
+        CompoundTag files = tag.getCompound("ChatFiles");
+        for (String key : files.getAllKeys())
         {
-            List<ChatLine> h = new ArrayList<>();
-            for (Tag t : chats.getList(key, Tag.TAG_COMPOUND))
+            String name = files.getString(key);
+            if (!name.isBlank()) chatFiles.put(UUID.fromString(key), name);
+        }
+
+        legacyHistories.clear();
+        if (tag.contains("Chats", Tag.TAG_COMPOUND))
+        {
+            CompoundTag chats = tag.getCompound("Chats");
+            for (String key : chats.getAllKeys())
             {
-                CompoundTag ct = (CompoundTag) t;
-                ListTag a = ct.getList("a", Tag.TAG_STRING);
-                List<String> args = new ArrayList<>();
-                for (int i = 0; i < a.size(); i++) args.add(a.getString(i));
-                h.add(new ChatLine(ct.getInt("r"), ct.getString("t"), args));
+                List<ChatLine> h = new ArrayList<>();
+                for (Tag t : chats.getList(key, Tag.TAG_COMPOUND))
+                {
+                    CompoundTag ct = (CompoundTag) t;
+                    ListTag a = ct.getList("a", Tag.TAG_STRING);
+                    List<String> args = new ArrayList<>();
+                    for (int i = 0; i < a.size(); i++) args.add(a.getString(i));
+                    h.add(new ChatLine(ct.getInt("r"), ct.getString("t"), args));
+                }
+                if (!h.isEmpty()) legacyHistories.put(UUID.fromString(key), h);
             }
-            histories.put(UUID.fromString(key), h);
         }
 
         ContainerHelper.loadAllItems(tag.getCompound("Inventory"), inventory.getItems(), registryAccess());
@@ -1209,7 +1259,8 @@ public class CompanionEntity extends PathfinderMob
 
     /** Вызывается после возвращения: сообщения игрокам и строка в ленте. */
     public void onRespawned(MinecraftServer server){
-        Set<UUID> notify = new HashSet<>(histories.keySet());
+        Set<UUID> notify = new HashSet<>(chatFiles.keySet());
+        notify.addAll(legacyHistories.keySet());
         if (followTarget != null) notify.add(followTarget);
         for (UUID id : notify) {
             ServerPlayer p = server.getPlayerList().getPlayer(id);

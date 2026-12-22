@@ -165,7 +165,7 @@ public class CompanionChatScreen extends Screen {
     }
 
     public void add(ChatLine l) {
-        if (l.role() != ChatLine.PLAYER) {
+        if (l.role() == ChatLine.COMPANION || l.role() == ChatLine.ERROR) {
             streaming = null;
             waiting = false;
         }

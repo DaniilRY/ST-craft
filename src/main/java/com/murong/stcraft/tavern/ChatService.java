@@ -39,15 +39,72 @@ public final class ChatService
 
     private record Ctx(TavernCharacter ch, TavernClient.Settings st) {}
 
+    private record Session(
+            TavernCharacter ch,
+            TavernClient.Settings st,
+            Persona pe,
+            TavernChat chat,
+            boolean clearLegacy
+    ) {}
+
+    private record GenResult(
+            Session session,
+            String rawReply,
+            boolean skippedNoPlayer,
+            Throwable genError
+    ) {}
+
     private static CompletableFuture<Ctx> load(String avatar)
     {
         TavernClient t = TavernCommands.CLIENT;
         return t.getSettings().thenCompose(st -> t.getCharacter(avatar).thenApply(ch -> new Ctx(ch, st)));
     }
 
+    /** Загружает карточку, настройки и .jsonl-чат из SillyTavern; при первом открытии мигрирует старый NBT или добавляет first_mes. */
+    private static CompletableFuture<Session> loadSession(
+            String avatar,
+            String fileName,
+            String selPersona,
+            String nick,
+            List<ChatLine> legacy
+    ) {
+        TavernClient t = TavernCommands.CLIENT;
+        return load(avatar).thenCompose(ctx -> {
+            Persona pe = PersonaService.pick(ctx.st(), selPersona, nick);
+            return t.getChat(ctx.ch().avatar(), ctx.ch().name(), fileName).thenCompose(chat -> {
+                if (chat.isEmpty()) {
+                    if (!legacy.isEmpty()) {
+                        for (ChatLine l : legacy) {
+                            if (l.role() == ChatLine.PLAYER) {
+                                chat.appendUser(pe, l.text());
+                            } else if (l.role() == ChatLine.COMPANION) {
+                                chat.appendCompanion(ctx.ch().name(), l.text(), ctx.st().source(), ctx.st().model());
+                            } else if (l.role() == ChatLine.SYSTEM || l.role() == ChatLine.INFO) {
+                                chat.appendNotice(l);
+                            }
+                        }
+                        if (!chat.isEmpty()) {
+                            return t.saveChat(ctx.ch(), fileName, chat)
+                                    .thenApply(v -> new Session(ctx.ch(), ctx.st(), pe, chat, true));
+                        }
+                    }
+                    if (!ctx.ch().firstMes().isBlank()) {
+                        chat.appendCompanion(ctx.ch().name(),
+                                mac(ctx.ch().firstMes(), ctx.ch().name(), pe.name()), "", "");
+                        return t.saveChat(ctx.ch(), fileName, chat)
+                                .thenApply(v -> new Session(ctx.ch(), ctx.st(), pe, chat, !legacy.isEmpty()));
+                    }
+                    return CompletableFuture.completedFuture(
+                            new Session(ctx.ch(), ctx.st(), pe, chat, !legacy.isEmpty()));
+                }
+                return t.ensureActiveChat(ctx.ch(), fileName)
+                        .thenApply(v -> new Session(ctx.ch(), ctx.st(), pe, chat, !legacy.isEmpty()));
+            });
+        });
+    }
+
     private static void note(ServerPlayer sp, CompanionEntity c, ChatLine line)
     {
-        c.addHistory(sp.getUUID(), line);
         tell(sp, c, line);
     }
 
@@ -55,18 +112,25 @@ public final class ChatService
     {
         c.wake();
         UUID id = sp.getUUID();
+        String fileName = c.getOrCreateChatFile(sp);
+        List<ChatLine> legacy = c.peekLegacyHistory(id);
         String sel = PersonaService.selected(sp);
         String nick = sp.getGameProfile().getName();
-        load(c.getAvatar()).whenComplete((ctx, err) -> sp.getServer().execute(() -> {
-            Persona pe = err == null ? PersonaService.pick(ctx.st(), sel, nick) : new Persona("", nick, "");
-            if (err == null && c.history(id).isEmpty() && !ctx.ch().firstMes().isBlank())
-            {
-                c.addHistory(id, new ChatLine(ChatLine.COMPANION,
-                        mac(ctx.ch().firstMes(), ctx.ch().name(), pe.name())));
+        loadSession(c.getAvatar(), fileName, sel, nick, legacy).whenComplete((s, err) -> sp.getServer().execute(() -> {
+            if (err == null) {
+                if (s.clearLegacy()) c.clearLegacyHistory(id);
+                List<ChatLine> recent = s.chat().recentChatLines(Config.HISTORY_MAX.get());
+                PacketDistributor.sendToPlayer(sp,
+                        new OpenChatPayload(c.getId(), c.getName().getString(), s.pe().name(), recent));
+            } else {
+                List<ChatLine> fallback = legacy.size() <= Config.HISTORY_MAX.get()
+                        ? legacy
+                        : List.copyOf(legacy.subList(legacy.size() - Config.HISTORY_MAX.get(), legacy.size()));
+                PacketDistributor.sendToPlayer(sp,
+                        new OpenChatPayload(c.getId(), c.getName().getString(), nick, fallback));
+                tell(sp, c, errorLine(err));
             }
-            PacketDistributor.sendToPlayer(sp, new OpenChatPayload(c.getId(), c.getName().getString(), pe.name(), List.copyOf(c.history(id))));
             PacketDistributor.sendToPlayer(sp, new AffinityPayload(c.getId(), c.getAffinity(id)));
-            if (err != null) tell(sp, c, errorLine(err));
         }));
     }
 
@@ -102,23 +166,36 @@ public final class ChatService
         });
     }
 
-    private static void trimTrailingNotices(List<ChatLine> h) {
-        while (!h.isEmpty()) {
-            int role = h.get(h.size() - 1).role();
-            if (role == ChatLine.PLAYER || role == ChatLine.COMPANION) break;
-            h.remove(h.size() - 1);
-        }
-    }
-
     private static void deleteLast(ServerPlayer sp, CompanionEntity c) {
         if (c.isBusy()) {
             reject(sp, c.getId(), "stcraft.chat.busy");
             return;
         }
-        List<ChatLine> h = c.history(sp.getUUID());
-        trimTrailingNotices(h);
-        if (!h.isEmpty()) h.remove(h.size() - 1);
-        PacketDistributor.sendToPlayer(sp, new ChatHistoryPayload(c.getId(), List.copyOf(h), false));
+        c.setBusy(true);
+        UUID id = sp.getUUID();
+        String fileName = c.getOrCreateChatFile(sp);
+        List<ChatLine> legacy = c.peekLegacyHistory(id);
+        String sel = PersonaService.selected(sp);
+        String nick = sp.getGameProfile().getName();
+
+        loadSession(c.getAvatar(), fileName, sel, nick, legacy)
+                .thenCompose(s -> {
+                    boolean removed = s.chat().removeLastDialogueMessage();
+                    CompletableFuture<Void> save = removed
+                            ? TavernCommands.CLIENT.saveChat(s.ch(), fileName, s.chat())
+                            : CompletableFuture.completedFuture(null);
+                    return save.thenApply(v -> s);
+                })
+                .whenComplete((s, err) -> sp.getServer().execute(() -> {
+                    c.setBusy(false);
+                    if (err == null) {
+                        if (s.clearLegacy()) c.clearLegacyHistory(id);
+                        PacketDistributor.sendToPlayer(sp, new ChatHistoryPayload(
+                                c.getId(), s.chat().recentChatLines(Config.HISTORY_MAX.get()), false));
+                    } else {
+                        tell(sp, c, errorLine(err));
+                    }
+                }));
     }
 
     private static void regenerate(ServerPlayer sp, CompanionEntity c) {
@@ -126,19 +203,8 @@ public final class ChatService
             reject(sp, c.getId(), "stcraft.chat.busy");
             return;
         }
-        List<ChatLine> h = c.history(sp.getUUID());
-        trimTrailingNotices(h);
-        if (!h.isEmpty() && h.get(h.size() - 1).role() == ChatLine.COMPANION) {
-            h.remove(h.size() - 1);
-        }
-        boolean hasPlayer = h.stream().anyMatch(l -> l.role() == ChatLine.PLAYER);
-        if (!hasPlayer) {
-            PacketDistributor.sendToPlayer(sp, new ChatHistoryPayload(c.getId(), List.copyOf(h), false));
-            return;
-        }
         c.wake();
-        PacketDistributor.sendToPlayer(sp, new ChatHistoryPayload(c.getId(), List.copyOf(h), true));
-        generateReply(sp, c);
+        runTurn(sp, c, null, null, true);
     }
     /** "@имя сообщение" в игровом чате: видят только автор и персонаж. */
     public static void handleMention(ServerChatEvent e)
@@ -204,26 +270,34 @@ public final class ChatService
         c.wake();
 
         UUID id = sp.getUUID();
-        c.addHistory(id, new ChatLine(ChatLine.PLAYER, text));
-
+        ChatLine immediateNotice = null;
         if (!c.isStaying() && c.relation(id) != Relation.HOSTILE && STOP.matcher(text).find())
         {
             c.stay();
-            note(sp, c, new ChatLine(ChatLine.SYSTEM, "stcraft.chat.now_staying",
-                    List.of(c.getName().getString())));
+            immediateNotice = new ChatLine(ChatLine.SYSTEM, "stcraft.chat.now_staying",
+                    List.of(c.getName().getString()));
+            tell(sp, c, immediateNotice);
         }
         else if (!c.isFree() && RELEASE.matcher(text).find())
         {
             c.release();
-            note(sp, c, new ChatLine(ChatLine.SYSTEM, "stcraft.chat.now_free",
-                    List.of(c.getName().getString())));
+            immediateNotice = new ChatLine(ChatLine.SYSTEM, "stcraft.chat.now_free",
+                    List.of(c.getName().getString()));
+            tell(sp, c, immediateNotice);
         }
-        generateReply(sp, c);
+        runTurn(sp, c, text, immediateNotice, false);
     }
 
-    private static void generateReply(ServerPlayer sp, CompanionEntity c)
-    {
+    private static void runTurn(
+            ServerPlayer sp,
+            CompanionEntity c,
+            String newPlayerText,
+            ChatLine playerNotice,
+            boolean isRegenerate
+    ) {
         UUID id = sp.getUUID();
+        String fileName = c.getOrCreateChatFile(sp);
+        List<ChatLine> legacy = c.peekLegacyHistory(id);
         String sel = PersonaService.selected(sp);
         String nick = sp.getGameProfile().getName();
         boolean stream = Config.STREAMING.get();
@@ -235,7 +309,6 @@ public final class ChatService
         String gear = c.describeGear();
         String world = c.describeWorld();
         String seen = c.describePlayer(sp);
-        List<ChatLine> snapshot = List.copyOf(c.history(id));
 
         StringBuffer raw = new StringBuffer();
         MarkerFilter live = new MarkerFilter();
@@ -248,30 +321,96 @@ public final class ChatService
             }
         } : null;
 
-        load(c.getAvatar())
-                .thenCompose(x -> {
-                    Persona pe = PersonaService.pick(x.st(), sel, nick);
-                    Lorebook.BookPlan plan = Lorebook.planBooks(x.ch(), x.st(), pe);
+        loadSession(c.getAvatar(), fileName, sel, nick, legacy)
+                .thenCompose(s -> {
+                    if (newPlayerText != null) {
+                        s.chat().appendUser(s.pe(), newPlayerText);
+                        if (playerNotice != null) s.chat().appendNotice(playerNotice);
+                        return TavernCommands.CLIENT.saveChat(s.ch(), fileName, s.chat()).thenApply(v -> s);
+                    }
+                    if (isRegenerate && s.chat().removeTrailingCompanionMessage()) {
+                        return TavernCommands.CLIENT.saveChat(s.ch(), fileName, s.chat()).thenApply(v -> s);
+                    }
+                    return CompletableFuture.completedFuture(s);
+                })
+                .thenCompose(s -> {
+                    if (isRegenerate) {
+                        boolean hasPlayer = s.chat().hasPlayerMessage();
+                        List<ChatLine> recent = s.chat().recentChatLines(Config.HISTORY_MAX.get());
+                        sp.getServer().execute(() -> PacketDistributor.sendToPlayer(
+                                sp, new ChatHistoryPayload(c.getId(), recent, hasPlayer)));
+                        if (!hasPlayer) {
+                            return CompletableFuture.completedFuture(new GenResult(s, "", true, null));
+                        }
+                    }
+
+                    List<ChatLine> fullHistory = s.chat().toChatLines();
+                    Lorebook.BookPlan plan = Lorebook.planBooks(s.ch(), s.st(), s.pe());
                     return TavernCommands.CLIENT.getWorldInfos(plan.allBooksToFetch())
                             .thenCompose(books -> TavernCommands.CLIENT.generate(
-                                    buildMessages(x.ch(), x.st(), pe, snapshot, mode, gear, world, seen, affinity, plan, books),
-                                    x.ch().name(), pe.name(), x.st(), stream, onDelta));
+                                    buildMessages(s.ch(), s.st(), s.pe(), fullHistory, mode, gear, world, seen, affinity, plan, books),
+                                    s.ch().name(), s.pe().name(), s.st(), stream, onDelta))
+                            .handle((reply, genErr) -> new GenResult(s, reply, false, genErr));
                 })
-                .whenComplete((reply, err) -> sp.getServer().execute(() -> {
-                    c.setBusy(false);
+                .whenComplete((res, loadErr) -> sp.getServer().execute(() -> {
+                    if (res != null && res.session().clearLegacy()) {
+                        c.clearLegacyHistory(id);
+                    }
+                    if (loadErr != null) {
+                        c.setBusy(false);
+                        tell(sp, c, errorLine(loadErr));
+                        return;
+                    }
+                    if (res.skippedNoPlayer()) {
+                        c.setBusy(false);
+                        return;
+                    }
+
+                    Session s = res.session();
+                    Throwable genErr = res.genError();
                     MarkerFilter f = new MarkerFilter();
-                    String out = ((f.accept(err == null ? reply : raw.toString())) + f.finish()).trim();
-                    com.murong.stcraft.STCraft.LOGGER.info("Reply raw: {}", err == null ? reply : raw.toString());
-                    if (!out.isEmpty())
-                    {
-                        c.addHistory(id, new ChatLine(ChatLine.COMPANION, out));
+                    String textSrc = genErr == null ? res.rawReply() : raw.toString();
+                    String out = (f.accept(textSrc == null ? "" : textSrc) + f.finish()).trim();
+                    STCraft.LOGGER.info("Reply raw: {}", textSrc);
+
+                    if (!out.isEmpty()) {
+                        s.chat().appendCompanion(s.ch().name(), out, s.st().source(), s.st().model());
                         tell(sp, c, new ChatLine(ChatLine.COMPANION, out));
                     }
-                    if (err != null) tell(sp, c, errorLine(err));
-                    else if (out.isEmpty() && f.marker() == null) {
+                    if (genErr != null) {
+                        tell(sp, c, errorLine(genErr));
+                    } else if (out.isEmpty() && f.marker() == null) {
                         tell(sp, c, new ChatLine(ChatLine.ERROR, "stcraft.chat.empty_reply"));
                     }
-                    for (String m : f.markers()) applyMarker(sp, c, m);
+
+                    List<ChatLine> markerNotices = new ArrayList<>();
+                    for (String m : f.markers()) {
+                        ChatLine notice = applyMarker(sp, c, m);
+                        if (notice != null) {
+                            s.chat().appendNotice(notice);
+                            markerNotices.add(notice);
+                            tell(sp, c, notice);
+                        }
+                    }
+
+                    // Если ответ состоял только из маркера без текста — сбрасываем индикатор ожидания на клиенте
+                    if (out.isEmpty() && genErr == null && f.marker() != null) {
+                        PacketDistributor.sendToPlayer(sp, new ChatHistoryPayload(
+                                c.getId(), s.chat().recentChatLines(Config.HISTORY_MAX.get()), false));
+                    }
+
+                    if (!out.isEmpty() || !markerNotices.isEmpty()) {
+                        TavernCommands.CLIENT.saveChat(s.ch(), fileName, s.chat())
+                                .whenComplete((v, saveErr) -> {
+                                    if (saveErr != null) {
+                                        STCraft.LOGGER.warn("Failed to save companion reply to Tavern chat '{}': {}",
+                                                fileName, saveErr.toString());
+                                    }
+                                    sp.getServer().execute(() -> c.setBusy(false));
+                                });
+                    } else {
+                        c.setBusy(false);
+                    }
                 }));
     }
 
@@ -285,41 +424,41 @@ public final class ChatService
         });
     }
 
-    private static void applyMarker(ServerPlayer sp, CompanionEntity c, String marker) {
-        if (marker == null) return;
+    private static ChatLine applyMarker(ServerPlayer sp, CompanionEntity c, String marker) {
+        if (marker == null) return null;
         List<String> name = List.of(c.getName().getString());
         if (marker.equals("[LIKE]") || marker.equals("[DISLIKE]")) {
             c.chatReaction(sp, marker.equals("[LIKE]"));
-            return;
+            return null;
         }
         if (!c.relation(sp.getUUID()).allows(marker)) {
             sp.displayClientMessage(Component.translatable("stcraft.relation.refused", c.getName()), true);
-            return;
+            return null;
         }
         if (marker.equals("[FOLLOW]")) {
             if (!(c.isFollowing() && sp.getUUID().equals(c.getFollowTarget()))) {
                 c.follow(sp.getUUID());
-                note(sp, c, new ChatLine(ChatLine.SYSTEM, "stcraft.chat.now_following", name));
+                return new ChatLine(ChatLine.SYSTEM, "stcraft.chat.now_following", name);
             }
         }
         else if (marker.equals("[STAY]"))
         {
             if (!c.isStaying()) {
                 c.stay();
-                note(sp, c, new ChatLine(ChatLine.SYSTEM, "stcraft.chat.now_staying", name));
+                return new ChatLine(ChatLine.SYSTEM, "stcraft.chat.now_staying", name);
             }
         }
         else if (marker.equals("[FREE]"))
         {
             if (!c.isFree()) {
                 c.release();
-                note(sp, c, new ChatLine(ChatLine.SYSTEM, "stcraft.chat.now_free", name));
+                return new ChatLine(ChatLine.SYSTEM, "stcraft.chat.now_free", name);
             }
         }
         else if (marker.equals("[HOME]"))
         {
             c.setHome(c.blockPosition());
-            note(sp, c, new ChatLine(ChatLine.SYSTEM, "stcraft.chat.home_set", name));
+            return new ChatLine(ChatLine.SYSTEM, "stcraft.chat.home_set", name);
         }
         else if (marker.regionMatches(true, 0, "[GIVE:", 0, 6))
         {
@@ -328,8 +467,9 @@ public final class ChatService
         else if (marker.equals("[GOHOME]"))
         {
             c.goHome();
-            note(sp, c, new ChatLine(ChatLine.SYSTEM, "stcraft.chat.going_home", name));
+            return new ChatLine(ChatLine.SYSTEM, "stcraft.chat.going_home", name);
         }
+        return null;
     }
 
     /** [GIVE:id], [GIVE:id:N], [GIVE:id:all]. Без количества отдаётся всё, что есть. */
@@ -377,7 +517,8 @@ public final class ChatService
         List<ChatLine> talk = history.stream()
                 .filter(l -> l.role() == ChatLine.PLAYER || l.role() == ChatLine.COMPANION)
                 .toList();
-        List<ChatLine> recentTalk = talk.subList(Math.max(0, talk.size() - Tuning.PROMPT_HISTORY), talk.size());
+        int promptMax = Config.PROMPT_HISTORY.get();
+        List<ChatLine> recentTalk = talk.subList(Math.max(0, talk.size() - promptMax), talk.size());
 
         Lorebook.Result lore = Lorebook.evaluate(ch, st, pe, talk, plan, books);
 

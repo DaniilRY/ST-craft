@@ -174,6 +174,18 @@ public class TavernClient
             String s = str(oai, "wi_format");
             return s.isBlank() ? "{0}" : s;
         }
+
+        public String source()
+        {
+            return str(oai, "chat_completion_source");
+        }
+
+        public String model()
+        {
+            String src = source();
+            if (src.isBlank()) return "";
+            return str(oai, src.equals("makersuite") ? "google_model" : src + "_model");
+        }
     }
 
     private CompletableFuture<Void> ensureToken()
@@ -207,7 +219,15 @@ public class TavernClient
             {
                 throw new TavernException("stcraft.error.http", String.valueOf(r.statusCode()), trim(r.body()));
             }
-            return r.body().isBlank() ? (JsonElement) JsonNull.INSTANCE : JsonParser.parseString(r.body());
+            if (r.body().isBlank()) return (JsonElement) JsonNull.INSTANCE;
+            try
+            {
+                return JsonParser.parseString(r.body());
+            }
+            catch (JsonSyntaxException ex)
+            {
+                return new JsonPrimitive(r.body());
+            }
         }).whenComplete((r, e) -> STCraft.LOGGER.info("Tavern {} -> {} in {} ms",
                 path, e == null ? "ok" : rootOf(e).toString(), System.currentTimeMillis() - t0)
         ).exceptionally(e -> { throw wrap(path, e); });
@@ -255,7 +275,8 @@ public class TavernClient
                 depthVal,
                 depthRole,
                 world.trim(),
-                embedded
+                embedded,
+                str(o, "chat")
         );
     }
 
@@ -334,6 +355,43 @@ public class TavernClient
                 });
     }
 
+    public CompletableFuture<TavernChat> getChat(String avatar, String charName, String fileName)
+    {
+        JsonObject req = new JsonObject();
+        req.addProperty("avatar_url", avatar);
+        req.addProperty("file_name", fileName);
+        if (charName != null && !charName.isBlank()) req.addProperty("ch_name", charName);
+        return post("/api/chats/get", req).thenApply(TavernChat::parse);
+    }
+
+    public CompletableFuture<Void> saveChat(TavernCharacter ch, String fileName, TavernChat chat)
+    {
+        JsonObject req = new JsonObject();
+        req.addProperty("avatar_url", ch.avatar());
+        req.addProperty("file_name", fileName);
+        if (!ch.name().isBlank()) req.addProperty("ch_name", ch.name());
+        req.add("chat", chat.toJsonArray());
+        req.addProperty("force", true);
+        return post("/api/chats/save", req).thenCompose(v -> ensureActiveChat(ch, fileName));
+    }
+
+    public CompletableFuture<Void> ensureActiveChat(TavernCharacter ch, String fileName)
+    {
+        if (fileName == null || fileName.isBlank() || fileName.equals(ch.activeChat())) {
+            return CompletableFuture.completedFuture(null);
+        }
+        JsonObject req = new JsonObject();
+        req.addProperty("avatar", ch.avatar());
+        req.addProperty("chat", fileName);
+        return post("/api/characters/merge-attributes", req)
+                .thenAccept(v -> cache.remove(ch.avatar()))
+                .exceptionally(err -> {
+                    STCraft.LOGGER.warn("Failed to update active chat '{}' for '{}': {}",
+                            fileName, ch.avatar(), rootOf(err).toString());
+                    return null;
+                });
+    }
+
     public CompletableFuture<Settings> getSettings()
     {
         return post("/api/settings/get", new JsonObject()).thenApply(json -> {
@@ -350,8 +408,8 @@ public class TavernClient
     public CompletableFuture<String> generate(JsonArray messages, String charName, String userName, Settings st, boolean stream, Consumer<String> onDelta)
     {
         JsonObject oai = st.oai();
-        String source = str(oai, "chat_completion_source");
-        String model = str(oai, source.equals("makersuite") ? "google_model" : source + "_model");
+        String source = st.source();
+        String model = st.model();
         if (source.isBlank() || model.isBlank())
         {
             return CompletableFuture.failedFuture(new TavernException("stcraft.error.no_model"));
