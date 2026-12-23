@@ -120,13 +120,23 @@ public class STCraft
             if (e.getSource().getEntity() instanceof CompanionEntity c) e.getDrops().forEach(c::markLoot);
         });
         NeoForge.EVENT_BUS.addListener((LivingDeathEvent e) -> {
-            if (e.getEntity() instanceof ServerPlayer sp && sp.server != null) {
+            LivingEntity victim = e.getEntity();
+            if (victim instanceof ServerPlayer sp && sp.server != null) {
                 for (ServerLevel lvl : sp.server.getAllLevels()) {
                     for (CompanionEntity c : lvl.getEntities(COMPANION.get(), LivingEntity::isAlive)) {
                         c.onPlayerDeath(sp);
                     }
                 }
                 Graveyard.get(sp.server).onPlayerDeath(sp.getUUID());
+            }
+            if (victim.level() instanceof ServerLevel sl && !(victim instanceof CompanionEntity)) {
+                var killer = e.getSource().getEntity();
+                for (CompanionEntity c : sl.getEntitiesOfClass(CompanionEntity.class,
+                        victim.getBoundingBox().inflate(32.0), LivingEntity::isAlive)) {
+                    if (c != killer && c.wasFighting(victim)) {
+                        c.onAssistedKill(victim);
+                    }
+                }
             }
         });
         NeoForge.EVENT_BUS.addListener((PlayerInteractEvent.RightClickBlock e) -> {

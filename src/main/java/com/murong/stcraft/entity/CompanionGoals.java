@@ -1,6 +1,5 @@
 package com.murong.stcraft.entity;
 
-import com.murong.stcraft.Config;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerLevel;
@@ -231,7 +230,8 @@ public final class CompanionGoals {
 
         @Override
         public void tick() {
-            Player p = c.level().getNearestPlayer(c, 8);
+            Player p = c.talkingPlayer();
+            if (p == null) p = c.level().getNearestPlayer(c, 8);
             if (p != null) c.getLookControl().setLookAt(p, 30.0F, 30.0F);
         }
     }

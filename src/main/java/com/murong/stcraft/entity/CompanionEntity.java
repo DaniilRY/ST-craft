@@ -1,6 +1,5 @@
 package com.murong.stcraft.entity;
 
-import com.murong.stcraft.Config;
 import com.murong.stcraft.Tuning;
 import com.murong.stcraft.network.AffinityPayload;
 import com.murong.stcraft.network.ChatLine;
@@ -10,7 +9,6 @@ import net.minecraft.ChatFormatting;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.Holder;
-import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
@@ -32,6 +30,7 @@ import net.minecraft.sounds.SoundEvent;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.DamageTypeTags;
+import net.minecraft.util.Mth;
 import net.minecraft.world.*;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.*;
@@ -72,6 +71,8 @@ public class CompanionEntity extends PathfinderMob
     private static final EntityDataAccessor<Boolean> SHOOTING = SynchedEntityData.defineId(CompanionEntity.class, EntityDataSerializers.BOOLEAN);
 
     private static final EntityDataAccessor<Integer> MODE = SynchedEntityData.defineId(CompanionEntity.class, EntityDataSerializers.INT);
+    private static final EntityDataAccessor<Optional<UUID>> FOLLOW_UUID = SynchedEntityData.defineId(CompanionEntity.class, EntityDataSerializers.OPTIONAL_UUID);
+    private static final EntityDataAccessor<String> FOLLOW_NAME = SynchedEntityData.defineId(CompanionEntity.class, EntityDataSerializers.STRING);
     public static final TicketType<ChunkPos> TICKET = TicketType.create("stcraft_companion", Comparator.comparingLong(ChunkPos::toLong), 40);
     private static final EntityDataAccessor<Boolean> INVULN = SynchedEntityData.defineId(CompanionEntity.class, EntityDataSerializers.BOOLEAN);
     private static final EntityDataAccessor<Boolean> ATTACK_MOBS = SynchedEntityData.defineId(CompanionEntity.class, EntityDataSerializers.BOOLEAN);
@@ -111,7 +112,7 @@ public class CompanionEntity extends PathfinderMob
     private ResourceLocation spotDim;
     private int goHomeTicks;
 
-    private int talkTicks;
+    private final Map<UUID, Integer> talkingPlayers = new HashMap<>();
     private int noSleepUntil;
     private BlockPos sleepTarget;
 
@@ -119,94 +120,103 @@ public class CompanionEntity extends PathfinderMob
     private final Map<UUID, Integer> affinity = new HashMap<>();
     private final Map<UUID, Long> lastHit = new HashMap<>();
     private final Map<UUID, Long> grudge = new HashMap<>(); // с какого игрового времени отсчитывается остывание враждебности
-    private final Set<UUID> aggro = new HashSet<>();         // на кого сейчас агрится при отношении -10
+    private final Set<UUID> aggro = new HashSet<>();         // на кого сейчас агрится при отношении <= AGGRO_THRESHOLD
     private final Map<UUID, int[]> daily = new HashMap<>(); // {день, прибавка за общение, за подарки}
-    private static final int CHAT_PER_DAY = 2, GIFT_PER_DAY = 3;
     private static final String GIFT_FOR = "stcraftGiftFor", GIFT_COUNTED = "stcraftGiftCounted";
 
-    public int getAffinity(UUID player) { return affinity.getOrDefault(player, 0); }
-    public Relation relation(UUID player) { return Relation.of(getAffinity(player)); }
+    public int getAffinity(UUID player) { return affinity.getOrDefault(player, AffinityRules.DEFAULT); }
+    public Relation relation(UUID player) { return AffinityRules.relationOf(getAffinity(player)); }
 
     public void changeAffinity(ServerPlayer p, int delta) {
         UUID id = p.getUUID();
         int old = getAffinity(id);
-        int now = Math.max(Relation.MIN, Math.min(Relation.MAX, old + delta));
+        int now = AffinityRules.clamp(old + delta);
         if (delta < 0) {
-            if (now < Relation.WARY_FLOOR) grudge.put(id, level().getGameTime()); // новая обида: отсчёт заново
-            if (now <= Relation.MIN) aggro.add(id);
+            if (now < AffinityRules.FORGIVE_CEILING) grudge.put(id, level().getGameTime()); // новая обида: отсчёт заново
+            if (now <= AffinityRules.AGGRO_THRESHOLD) aggro.add(id);
         }
-        if (now > Relation.MIN) {
+        if (now > AffinityRules.AGGRO_THRESHOLD) {
             aggro.remove(id);
             if (getTarget() == p) setTarget(null);
         }
-        if (now >= Relation.WARY_FLOOR) grudge.remove(id);
+        if (now >= AffinityRules.FORGIVE_CEILING) grudge.remove(id);
         if (now == old) return;
-        if (now == 0) affinity.remove(id);
+        if (now == AffinityRules.DEFAULT) affinity.remove(id);
         else affinity.put(id, now);
         PacketDistributor.sendToPlayer(p, new AffinityPayload(getId(), now));
-        if (Relation.of(now) == Relation.HOSTILE && isFollowing() && id.equals(followTarget)) release();
+        if (AffinityRules.relationOf(now) == Relation.HOSTILE && isFollowing() && id.equals(getFollowTarget())) release();
     }
 
     public void setAffinity(ServerPlayer p, int value) {
         UUID id = p.getUUID();
         int old = getAffinity(id);
-        int now = Math.max(Relation.MIN, Math.min(Relation.MAX, value));
+        int now = AffinityRules.clamp(value);
         if (now == old) return;
-        if (now == 0) affinity.remove(id);
+        if (now == AffinityRules.DEFAULT) affinity.remove(id);
         else affinity.put(id, now);
-        if (now < Relation.WARY_FLOOR) grudge.put(id, level().getGameTime());
+        if (now < AffinityRules.FORGIVE_CEILING) grudge.put(id, level().getGameTime());
         else grudge.remove(id);
-        if (now <= Relation.MIN) {
+        if (now <= AffinityRules.AGGRO_THRESHOLD) {
             aggro.add(id);
         } else {
             aggro.remove(id);
             if (getTarget() == p) setTarget(null);
         }
         PacketDistributor.sendToPlayer(p, new AffinityPayload(getId(), now));
-        if (Relation.of(now) == Relation.HOSTILE && isFollowing() && id.equals(followTarget)) release();
+        if (AffinityRules.relationOf(now) == Relation.HOSTILE && isFollowing() && id.equals(getFollowTarget())) release();
     }
 
     /** Прибавка за общение или подарок ограничена в день, чтобы отношение нельзя было накрутить. */
+    private int[] dailyFor(UUID player) {
+        int day = (int) (level().getGameTime() / AffinityRules.DAY_TICKS);
+        int[] d = daily.computeIfAbsent(player, k -> new int[]{day, 0, 0, 0});
+        if (d[0] != day || d.length < 4) {
+            int[] fresh = new int[]{day, 0, 0, 0};
+            daily.put(player, fresh);
+            return fresh;
+        }
+        return d;
+    }
+
     private void gain(ServerPlayer p, int amount, int slot, int limit) {
-        int day = (int) (level().getGameTime() / 24000L);
-        int[] d = daily.computeIfAbsent(p.getUUID(), k -> new int[]{day, 0, 0});
-        if (d[0] != day) { d[0] = day; d[1] = 0; d[2] = 0; }
+        int[] d = dailyFor(p.getUUID());
         int add = Math.min(amount, limit - d[slot]);
         if (add <= 0) return;
         d[slot] += add;
         changeAffinity(p, add);
     }
 
-    /** Враждебность со временем спадает до неприязни (-6): +1 за каждые FORGIVE_TICKS. */
+    /** Враждебность со временем спадает до неприязни (-6): +1 за каждые AffinityRules.FORGIVE_TICKS. */
     private void forgive() {
         if (!(level() instanceof ServerLevel sl)) return;
         long time = level().getGameTime();
+        int stepTicks = AffinityRules.FORGIVE_TICKS;
         for (UUID id : List.copyOf(affinity.keySet())) {
             int value = getAffinity(id);
-            if (value >= Relation.WARY_FLOOR) {
+            if (value >= AffinityRules.FORGIVE_CEILING) {
                 grudge.remove(id);
                 aggro.remove(id);
                 continue;
             }
             long since = grudge.computeIfAbsent(id, k -> time);
-            int steps = (int) Math.min(Relation.WARY_FLOOR - value, (time - since) / FORGIVE_TICKS);
+            int steps = (int) Math.min(AffinityRules.FORGIVE_CEILING - value, (time - since) / stepTicks);
             if (steps <= 0) continue;
-            grudge.put(id, since + (long) steps * FORGIVE_TICKS);
+            grudge.put(id, since + (long) steps * stepTicks);
             ServerPlayer p = sl.getServer().getPlayerList().getPlayer(id);
             if (p != null) changeAffinity(p, steps);
             else {
                 int next = value + steps;
                 affinity.put(id, next);
-                if (next > Relation.MIN) aggro.remove(id);
-                if (next >= Relation.WARY_FLOOR) grudge.remove(id);
+                if (next > AffinityRules.AGGRO_THRESHOLD) aggro.remove(id);
+                if (next >= AffinityRules.FORGIVE_CEILING) grudge.remove(id);
             }
         }
     }
 
-    /** Нападает ли он на этого игрока (только при отношении -10, пока не разагрится). */
+    /** Нападает ли он на этого игрока (только при отношении <= AGGRO_THRESHOLD, пока не разагрится). */
     public boolean isEnemy(LivingEntity e) {
         return e instanceof Player p && !p.isCreative() && !p.isSpectator()
-                && getAffinity(p.getUUID()) <= Relation.MIN && aggro.contains(p.getUUID());
+                && getAffinity(p.getUUID()) <= AffinityRules.AGGRO_THRESHOLD && aggro.contains(p.getUUID());
     }
 
     /** После смерти игрока персонаж разагривается. */
@@ -215,30 +225,110 @@ public class CompanionEntity extends PathfinderMob
         if (getTarget() == p) setTarget(null);
     }
 
+    private record CombatRecord(String label, boolean personalKill, long gameTime) {}
+
+    private final Deque<CombatRecord> recentCombat = new ArrayDeque<>();
+    private final Map<UUID, Long> engagedMobs = new HashMap<>();
+    private String lastAttackerLabel = "";
+    private long lastHurtByMobTime = -1L;
+
+    public static String entityLabel(LivingEntity e) {
+        if (e instanceof Player p) return "player " + p.getGameProfile().getName();
+        ResourceLocation key = BuiltInRegistries.ENTITY_TYPE.getKey(e.getType());
+        String idName = key.getPath().replace('_', ' ');
+        String localName = e.getType().getDescription().getString();
+        String base = localName.equalsIgnoreCase(idName) ? idName : idName + " (" + localName + ")";
+        if (e.hasCustomName() && e.getCustomName() != null) {
+            return base + " \"" + e.getCustomName().getString() + "\"";
+        }
+        return base;
+    }
+
+    private void markEngaged(LivingEntity e) {
+        if (e == null || e == this || level().isClientSide) return;
+        engagedMobs.put(e.getUUID(), level().getGameTime());
+        if (engagedMobs.size() > 32) pruneCombatMemory();
+    }
+
+    private void recordKill(LivingEntity victim, boolean personalKill) {
+        if (victim == null || victim == this || level().isClientSide) return;
+        engagedMobs.remove(victim.getUUID());
+        recentCombat.addLast(new CombatRecord(entityLabel(victim), personalKill, level().getGameTime()));
+        while (recentCombat.size() > MAX_COMBAT_RECORDS) recentCombat.removeFirst();
+    }
+
+    public boolean wasFighting(LivingEntity victim) {
+        if (victim == null) return false;
+        Long t = engagedMobs.get(victim.getUUID());
+        return t != null && (level().getGameTime() - t) <= COMBAT_MEMORY_TICKS;
+    }
+
+    public void onAssistedKill(LivingEntity victim) {
+        recordKill(victim, false);
+    }
+
+    private void pruneCombatMemory() {
+        long now = level().getGameTime();
+        while (!recentCombat.isEmpty() && now - recentCombat.peekFirst().gameTime() > COMBAT_MEMORY_TICKS) {
+            recentCombat.removeFirst();
+        }
+        engagedMobs.entrySet().removeIf(e -> now - e.getValue() > COMBAT_MEMORY_TICKS);
+        if (lastHurtByMobTime >= 0 && now - lastHurtByMobTime > COMBAT_MEMORY_TICKS) {
+            lastHurtByMobTime = -1L;
+            lastAttackerLabel = "";
+        }
+    }
+
+    @Override
+    public boolean doHurtTarget(Entity target) {
+        boolean hit = super.doHurtTarget(target);
+        if (hit && target instanceof LivingEntity le) markEngaged(le);
+        return hit;
+    }
+
     @Override
     public boolean killedEntity(ServerLevel level, LivingEntity victim) {
         if (victim instanceof ServerPlayer p) onPlayerDeath(p);
+        recordKill(victim, true);
         return super.killedEntity(level, victim);
     }
 
-    public void chatReaction(ServerPlayer p, boolean good) {
-        if (good) gain(p, 1, 1, CHAT_PER_DAY);
-        else changeAffinity(p, -1);
+    /**
+     * Применяет изменение отношений по решению модели ([AFFINITY:±N] или [LIKE]/[DISLIKE]).
+     * Обычные комплименты (+1) ограничены дневным лимитом, крупный положительный сдвиг по лору (>= +2)
+     * разрешён раз в игровой день в полном объёме, а ухудшение отношений (< 0) не ограничено.
+     * Возвращает фактически применённую разницу.
+     */
+    public int applyChatAffinity(ServerPlayer p, int rawDelta) {
+        int delta = Mth.clamp(rawDelta, -AffinityRules.CHAT_MAX_SHIFT, AffinityRules.CHAT_MAX_SHIFT);
+        if (delta == 0) return 0;
+        int before = getAffinity(p.getUUID());
+        if (delta < 0) {
+            changeAffinity(p, delta);
+        } else if (delta >= AffinityRules.LORE_SHIFT_MIN) {
+            int[] d = dailyFor(p.getUUID());
+            if (d[3] < AffinityRules.LORE_DAILY_POSITIVE_SHIFTS) {
+                d[3]++;
+                changeAffinity(p, delta);
+            } else {
+                gain(p, 1, 1, AffinityRules.CHAT_DAILY_LIMIT);
+            }
+        } else {
+            gain(p, delta, 1, AffinityRules.CHAT_DAILY_LIMIT);
+        }
+        return getAffinity(p.getUUID()) - before;
     }
 
-    private static int giftValue(ItemStack s) {
-        if (s.is(Items.ROTTEN_FLESH) || s.is(Items.SPIDER_EYE) || s.is(Items.POISONOUS_POTATO) || s.is(Items.PUFFERFISH)) return 0;
-        if (s.is(Items.DIAMOND) || s.is(Items.EMERALD) || s.is(Items.GOLD_INGOT) || s.is(Items.NETHERITE_INGOT)
-                || s.getRarity() != Rarity.COMMON) return 2;
-        return s.has(DataComponents.FOOD) || slotFor(s) != null ? 1 : 0;
+    public void chatReaction(ServerPlayer p, boolean good) {
+        applyChatAffinity(p, good ? AffinityRules.CHAT_LIKE_GAIN : AffinityRules.CHAT_DISLIKE_PENALTY);
     }
 
     private void rewardGift(ItemEntity ie) {
         if (!isGiftForMe(ie) || ie.getPersistentData().getBoolean(GIFT_COUNTED)) return;
         if (!(ie.getOwner() instanceof ServerPlayer sp)) return;
         ie.getPersistentData().putBoolean(GIFT_COUNTED, true);
-        int value = giftValue(ie.getItem());
-        if (value > 0) gain(sp, value, 2, GIFT_PER_DAY);
+        int value = AffinityRules.giftPoints(ie.getItem());
+        if (value > 0) gain(sp, value, 2, AffinityRules.GIFT_DAILY_LIMIT);
     }
 
     private boolean isGiftForMe(ItemEntity ie) {
@@ -286,13 +376,52 @@ public class CompanionEntity extends PathfinderMob
     @Override
     public boolean isBaby() { return entityData.get(CHILD); }
 
-    private UUID followTarget;
-
     public int getMode() { return entityData.get(MODE); }
     public boolean isFollowing() { return getMode() == FOLLOW; }
     public boolean isStaying() { return getMode() == STAY; }
     public boolean isFree() { return getMode() == FREE; }
-    public UUID getFollowTarget() { return followTarget; }
+    public UUID getFollowTarget() { return entityData.get(FOLLOW_UUID).orElse(null); }
+    public String getFollowName() { return entityData.get(FOLLOW_NAME); }
+
+    /** Следует ли персонаж сейчас за другим игроком (не за указанным). */
+    public boolean isFollowingOther(Player p) {
+        return p != null && isFollowingOther(p.getUUID());
+    }
+
+    public boolean isFollowingOther(UUID playerId) {
+        UUID ft = getFollowTarget();
+        return isFollowing() && ft != null && !ft.equals(playerId);
+    }
+
+    /** Может ли этот игрок менять режим передвижения персонажа ([FOLLOW], [STAY], [FREE], [GOHOME]). */
+    public boolean canControlMovement(ServerPlayer sp) {
+        return !isFollowingOther(sp);
+    }
+
+    /** Определяет имя игрока, которого сейчас сопровождает персонаж (для UI и системного промпта). */
+    public String resolveFollowName(MinecraftServer server) {
+        String current = getFollowName();
+        if (!current.isBlank()) return current;
+        UUID ft = getFollowTarget();
+        if (ft == null) return "";
+        if (server != null) {
+            ServerPlayer online = server.getPlayerList().getPlayer(ft);
+            if (online != null) {
+                String n = online.getGameProfile().getName();
+                entityData.set(FOLLOW_NAME, n);
+                return n;
+            }
+            if (server.getProfileCache() != null) {
+                var gp = server.getProfileCache().get(ft);
+                if (gp.isPresent() && gp.get().getName() != null && !gp.get().getName().isBlank()) {
+                    String n = gp.get().getName();
+                    entityData.set(FOLLOW_NAME, n);
+                    return n;
+                }
+            }
+        }
+        return "another player";
+    }
 
     public boolean isFriendlyInvulnerable() { return entityData.get(INVULN); }
     public void setFriendlyInvulnerable(boolean b) { entityData.set(INVULN, b); }
@@ -312,17 +441,30 @@ public class CompanionEntity extends PathfinderMob
     public void goHome()
     {
         wake();
-        followTarget = null;
+        entityData.set(FOLLOW_UUID, Optional.empty());
+        entityData.set(FOLLOW_NAME, "");
         entityData.set(MODE, FREE);
         goHomeTicks = 60;
         updateRestriction();
     }
 
+    public void follow(ServerPlayer player)
+    {
+        follow(player.getUUID(), player.getGameProfile().getName());
+    }
+
     public void follow(UUID player)
     {
+        Player p = level().getPlayerByUUID(player);
+        follow(player, p != null ? p.getGameProfile().getName() : "");
+    }
+
+    public void follow(UUID player, String playerName)
+    {
         wake();
-        followTarget = player;
-        entityData.set(MODE, FOLLOW);
+        entityData.set(FOLLOW_UUID, Optional.ofNullable(player));
+        entityData.set(FOLLOW_NAME, playerName == null ? "" : playerName);
+        entityData.set(MODE, player != null ? FOLLOW : FREE);
         goHomeTicks = 0;
         setTarget(null);
         updateRestriction();
@@ -331,7 +473,8 @@ public class CompanionEntity extends PathfinderMob
     public void stay()
     {
         wake();
-        followTarget = null;
+        entityData.set(FOLLOW_UUID, Optional.empty());
+        entityData.set(FOLLOW_NAME, "");
         entityData.set(MODE, STAY);
         goHomeTicks = 0;
         spot = blockPosition();
@@ -343,7 +486,8 @@ public class CompanionEntity extends PathfinderMob
 
     public void release() {
         wake();
-        followTarget = null;
+        entityData.set(FOLLOW_UUID, Optional.empty());
+        entityData.set(FOLLOW_NAME, "");
         entityData.set(MODE, FREE);
         goHomeTicks = 0;
         spot = blockPosition();
@@ -351,10 +495,46 @@ public class CompanionEntity extends PathfinderMob
         updateRestriction();
     }
 
-    public boolean isTalking() { return talkTicks > 0; }
-    public void setTalking(boolean open) {
-        if (open) wake();
-        talkTicks = open ? 60 : 0;
+    /** Должен ли персонаж сейчас стоять на месте ради открытого диалога (посторонний игрок не может заморозить движение за лидером). */
+    public boolean isTalking() {
+        if (talkingPlayers.isEmpty()) return false;
+        if (!isFollowing()) return true;
+        UUID ft = getFollowTarget();
+        if (ft != null && talkingPlayers.containsKey(ft)) return true;
+        Player leader = followPlayer();
+        return leader == null || distanceToSqr(leader) <= FOLLOW_START * FOLLOW_START;
+    }
+
+    /** На кого смотреть во время открытого окна чата. */
+    public Player talkingPlayer() {
+        if (talkingPlayers.isEmpty()) return null;
+        UUID ft = getFollowTarget();
+        if (ft != null && talkingPlayers.containsKey(ft)) {
+            Player leader = level().getPlayerByUUID(ft);
+            if (leader != null && distanceToSqr(leader) <= 256.0) return leader;
+        }
+        Player best = null;
+        double bestDist = 256.0;
+        for (UUID id : talkingPlayers.keySet()) {
+            Player p = level().getPlayerByUUID(id);
+            if (p == null) continue;
+            double d = distanceToSqr(p);
+            if (d <= bestDist) {
+                bestDist = d;
+                best = p;
+            }
+        }
+        return best;
+    }
+
+    public void setTalking(UUID player, boolean open) {
+        if (player == null) return;
+        if (open) {
+            if (!isFollowingOther(player)) wake();
+            talkingPlayers.put(player, 60);
+        } else {
+            talkingPlayers.remove(player);
+        }
     }
 
     public CompanionEntity(EntityType<? extends CompanionEntity> type, Level level)
@@ -421,6 +601,7 @@ public class CompanionEntity extends PathfinderMob
 
     private static String buildChatFileName(ServerPlayer sp) {
         String world = "";
+        String worldId = "";
         MinecraftServer srv = sp.server;
         if (srv != null) {
             var root = srv.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize().getFileName();
@@ -428,10 +609,12 @@ public class CompanionEntity extends PathfinderMob
             if (world.isBlank() || world.equals(".")) {
                 world = srv.getWorldData().getLevelName();
             }
+            worldId = Graveyard.get(srv).worldId();
         }
-        String cleanWorld = sanitizeFilePart(world, "World", 60);
+        String cleanWorld = sanitizeFilePart(world, "World", 50);
         String cleanPlayer = sanitizeFilePart(sp.getGameProfile().getName(), sp.getStringUUID(), 40);
-        return "MC - " + cleanWorld + " - " + cleanPlayer;
+        String worldPart = worldId.isBlank() ? cleanWorld : cleanWorld + " (" + worldId + ")";
+        return "MC - " + worldPart + " - " + cleanPlayer;
     }
 
     private static String sanitizeFilePart(String s, String fallback, int maxLen) {
@@ -456,6 +639,8 @@ public class CompanionEntity extends PathfinderMob
         builder.define(SLIM, false);
         builder.define(CHILD, false);
         builder.define(MODE, FREE);
+        builder.define(FOLLOW_UUID, Optional.empty());
+        builder.define(FOLLOW_NAME, "");
         builder.define(INVULN, false);
         builder.define(ATTACK_MOBS, false);
         builder.define(RESPAWN, false);
@@ -501,7 +686,11 @@ public class CompanionEntity extends PathfinderMob
         tag.putBoolean("AttackMobs", isAttackingMobs());
         tag.putBoolean("Respawn", isRespawnEnabled());
         if (homeDim != null) tag.putString("HomeDim", homeDim.toString());
-        if (followTarget != null) tag.putUUID("Follow", followTarget);
+        UUID ft = getFollowTarget();
+        if (ft != null) {
+            tag.putUUID("Follow", ft);
+            if (!getFollowName().isBlank()) tag.putString("FollowName", getFollowName());
+        }
 
         CompoundTag files = new CompoundTag();
         chatFiles.forEach((id, name) -> {
@@ -570,8 +759,10 @@ public class CompanionEntity extends PathfinderMob
         entityData.set(SLIM, tag.getBoolean("Slim"));
         entityData.set(CHILD, tag.getBoolean("Child"));
 
-        followTarget = tag.hasUUID("Follow") ? tag.getUUID("Follow") : null;
-        entityData.set(MODE, tag.contains("Mode") ? tag.getInt("Mode") : (followTarget != null ? FOLLOW : FREE));
+        UUID loadedFollow = tag.hasUUID("Follow") ? tag.getUUID("Follow") : null;
+        entityData.set(FOLLOW_UUID, Optional.ofNullable(loadedFollow));
+        entityData.set(FOLLOW_NAME, loadedFollow != null ? tag.getString("FollowName") : "");
+        entityData.set(MODE, tag.contains("Mode") ? tag.getInt("Mode") : (loadedFollow != null ? FOLLOW : FREE));
         entityData.set(INVULN, tag.getBoolean("Invuln"));
         entityData.set(ATTACK_MOBS, tag.getBoolean("AttackMobs"));
         entityData.set(RESPAWN, !tag.contains("Respawn") || tag.getBoolean("Respawn"));
@@ -650,19 +841,30 @@ public class CompanionEntity extends PathfinderMob
     }
 
     public Player followPlayer() {
-        return followTarget == null ? null : level().getPlayerByUUID(followTarget);
+        UUID ft = getFollowTarget();
+        return ft == null ? null : level().getPlayerByUUID(ft);
     }
 
     @Override
     public void tick() {
         super.tick();
         if (level().isClientSide || getAvatar().isEmpty()) return;
-        if (talkTicks > 0) talkTicks--;
+        if (!talkingPlayers.isEmpty()) {
+            talkingPlayers.entrySet().removeIf(e -> {
+                int next = e.getValue() - 1;
+                if (next <= 0) return true;
+                e.setValue(next);
+                return false;
+            });
+        }
         if (hurtCooldown > 0) hurtCooldown--;
         else if (tickCount % 40 == 0 && getHealth() < getMaxHealth()) heal(1.0F);
         if (tickCount % 20 == 0) updateRestriction();
         if (tickCount % 10 == 0) modeTick();
-        if (tickCount % 100 == 0) forgive();
+        if (tickCount % 100 == 0) {
+            forgive();
+            pruneCombatMemory();
+        }
         if (tickCount % 5 == 0 && !isSleeping()) scanForGifts();
     }
 
@@ -705,9 +907,12 @@ public class CompanionEntity extends PathfinderMob
             }
         }
 
-        if (getMode() != FOLLOW || followTarget == null) return;
-        ServerPlayer p = sl.getServer().getPlayerList().getPlayer(followTarget);
+        UUID ft = getFollowTarget();
+        if (getMode() != FOLLOW || ft == null) return;
+        ServerPlayer p = sl.getServer().getPlayerList().getPlayer(ft);
         if (p == null) return; // игрок не в сети
+        String currentName = p.getGameProfile().getName();
+        if (!currentName.equals(getFollowName())) entityData.set(FOLLOW_NAME, currentName);
 
         ChunkPos cp = chunkPosition();
         sl.getChunkSource().addRegionTicket(TICKET, cp, 3, cp);
@@ -818,9 +1023,21 @@ public class CompanionEntity extends PathfinderMob
         ItemStack s = ie.getItem();
         boolean thrown = ie.getOwner() instanceof Player;
         if (!thrown && !loot.contains(ie.getUUID())) return false;
+        if (thrown && ie.getOwner() instanceof Player p && relation(p.getUUID()) == Relation.HOSTILE) return false;
         if (ie.getPersistentData().hasUUID(GIFT_FOR) && !isGiftForMe(ie)) return false; // подарок другому
-        if (thrown && slotFor(s) != null) return closestToItem(ie);
+        EquipmentSlot slot = thrown ? slotFor(s) : null;
+        if (slot != null && ie.getOwner() instanceof Player giver && canEquipFrom(giver, slot)) {
+            return closestToItem(ie);
+        }
         return inventory.canAddItem(s) && closestToItem(ie);
+    }
+
+    /** Можно ли надеть брошенную игроком экипировку сразу на себя (чтобы посторонний не мог снять чужую броню подменой). */
+    private boolean canEquipFrom(Player giver, EquipmentSlot slot) {
+        if (giver == null || slot == null || relation(giver.getUUID()) == Relation.HOSTILE) return false;
+        if (isFollowingOther(giver)) return false;
+        if (getItemBySlot(slot).isEmpty()) return true;
+        return canOpenInventory(giver);
     }
 
     private boolean closestToItem(ItemEntity ie) {
@@ -854,7 +1071,8 @@ public class CompanionEntity extends PathfinderMob
         if (isDeadOrDying()) return;
         for (ItemEntity ie : level().getEntitiesOfClass(ItemEntity.class, getBoundingBox().inflate(1.0, 0.5, 1.0))) {
             if (ie.hasPickUpDelay() || !wants(ie)) continue;
-            if (ie.getOwner() instanceof Player giver && slotFor(ie.getItem()) != null) {
+            EquipmentSlot slot = slotFor(ie.getItem());
+            if (ie.getOwner() instanceof Player giver && slot != null && canEquipFrom(giver, slot)) {
                 if (receive(ie, giver)) return;
             } else if (store(ie)) {
                 return;
@@ -1102,6 +1320,62 @@ public class CompanionEntity extends PathfinderMob
                 + " {{user}} holds: " + (hands.isEmpty() ? "nothing (hands are empty)" : hands.toString().trim());
     }
 
+    /** Краткая сводка по текущему и недавнему бою (за последние 3 минуты), чтобы персонаж помнил недавние стычки. */
+    public String describeCombat() {
+        pruneCombatMemory();
+        long now = level().getGameTime();
+        List<String> parts = new ArrayList<>();
+
+        LivingEntity tgt = getTarget();
+        if (tgt != null && tgt.isAlive()) {
+            parts.add("currently fighting " + entityLabel(tgt));
+        }
+
+        Map<String, Integer> personalKills = new LinkedHashMap<>();
+        long newestKillAge = Long.MAX_VALUE;
+        Map<String, Integer> assistedKills = new LinkedHashMap<>();
+        long newestAssistAge = Long.MAX_VALUE;
+
+        for (CombatRecord r : recentCombat) {
+            long age = Math.max(0L, now - r.gameTime());
+            if (r.personalKill()) {
+                personalKills.merge(r.label(), 1, Integer::sum);
+                if (age < newestKillAge) newestKillAge = age;
+            } else {
+                assistedKills.merge(r.label(), 1, Integer::sum);
+                if (age < newestAssistAge) newestAssistAge = age;
+            }
+        }
+
+        if (!personalKills.isEmpty()) {
+            parts.add("you recently killed " + formatMobCounts(personalKills) + " (" + ageLabel(newestKillAge) + ")");
+        }
+        if (!assistedKills.isEmpty()) {
+            parts.add("you recently fought and helped defeat " + formatMobCounts(assistedKills) + " (" + ageLabel(newestAssistAge) + ")");
+        }
+        if (lastHurtByMobTime >= 0 && !lastAttackerLabel.isEmpty()) {
+            parts.add("recently attacked by " + lastAttackerLabel + " (" + ageLabel(now - lastHurtByMobTime) + ")");
+        }
+
+        if (parts.isEmpty()) return "";
+        return "Recent combat: " + String.join("; ", parts) + ".";
+    }
+
+    private static String formatMobCounts(Map<String, Integer> counts) {
+        List<String> items = new ArrayList<>(counts.size());
+        for (var e : counts.entrySet()) {
+            items.add(e.getValue() > 1 ? e.getValue() + "x " + e.getKey() : e.getKey());
+        }
+        return String.join(", ", items);
+    }
+
+    private static String ageLabel(long ticks) {
+        long sec = Math.max(1L, ticks / 20L);
+        if (sec < 15) return "just now";
+        if (sec < 60) return sec + "s ago";
+        return (sec / 60) + "m ago";
+    }
+
     private static String seen(ItemStack st) {
         String s = BuiltInRegistries.ITEM.getKey(st.getItem()) + " (" + st.getItem().getDescription().getString() + ")";
         return st.isEnchanted() ? s + ", has an enchantment glint" : s;
@@ -1136,6 +1410,7 @@ public class CompanionEntity extends PathfinderMob
     }
 
     public void shoot(LivingEntity target) {
+        markEngaged(target);
         ItemStack held = getMainHandItem();
         CompanionRanged.Entry reg = CompanionRanged.get(held.getItem());
         Style style = weaponStyle();
@@ -1206,9 +1481,10 @@ public class CompanionEntity extends PathfinderMob
         // удар игрока портит отношение (не чаще раза в 2 секунды), даже если персонаж неуязвим
         if (!level().isClientSide && amount > 0 && source.getEntity() instanceof ServerPlayer sp) {
             long now = level().getGameTime();
-            if (now - lastHit.getOrDefault(sp.getUUID(), -40L) >= 40) {
+            long cd = AffinityRules.HIT_COOLDOWN_TICKS;
+            if (now - lastHit.getOrDefault(sp.getUUID(), -cd) >= cd) {
                 lastHit.put(sp.getUUID(), now);
-                changeAffinity(sp, -1);
+                changeAffinity(sp, AffinityRules.HIT_PENALTY);
             }
         }
         if (isFriendlyInvulnerable() && !source.is(DamageTypeTags.BYPASSES_INVULNERABILITY)) {
@@ -1216,7 +1492,14 @@ public class CompanionEntity extends PathfinderMob
             if (attacker instanceof Player || attacker instanceof CompanionEntity) return false;
         }
         boolean hurt = super.hurt(source, amount);
-        if (hurt && !level().isClientSide) hurtCooldown = REGEN_DELAY_TICKS * 20;
+        if (hurt && !level().isClientSide) {
+            hurtCooldown = REGEN_DELAY_TICKS * 20;
+            if (source.getEntity() instanceof LivingEntity attacker && attacker != this) {
+                markEngaged(attacker);
+                lastAttackerLabel = entityLabel(attacker);
+                lastHurtByMobTime = level().getGameTime();
+            }
+        }
         return hurt;
     }
 
@@ -1227,11 +1510,11 @@ public class CompanionEntity extends PathfinderMob
         super.die(source);
         if (!first || !(level() instanceof ServerLevel sl)) return;
 
-        if (source.getEntity() instanceof ServerPlayer killer) changeAffinity(killer, -3);
+        if (source.getEntity() instanceof ServerPlayer killer) changeAffinity(killer, AffinityRules.KILL_PENALTY);
 
         MinecraftServer server = sl.getServer();
         boolean respawn = isRespawnEnabled();
-        int seconds = Config.RESPAWN_SECONDS.get();
+        int seconds = Tuning.respawnSeconds();
 
         // одно сообщение на всё: причина смерти и, если включено, через сколько он вернётся
         if (sl.getGameRules().getBoolean(GameRules.RULE_SHOWDEATHMESSAGES)) {
@@ -1254,14 +1537,15 @@ public class CompanionEntity extends PathfinderMob
         snap.putString("id", BuiltInRegistries.ENTITY_TYPE.getKey(getType()).toString());
         String dim = (spotDim != null ? spotDim : level().dimension().location()).toString();
         long due = server.overworld().getGameTime() + seconds * 20L;
-        Graveyard.get(server).add(new Graveyard.Entry(snap, due, getMode(), followTarget, spot, dim));
+        Graveyard.get(server).add(new Graveyard.Entry(snap, due, getMode(), getFollowTarget(), spot, dim));
     }
 
     /** Вызывается после возвращения: сообщения игрокам и строка в ленте. */
     public void onRespawned(MinecraftServer server){
         Set<UUID> notify = new HashSet<>(chatFiles.keySet());
         notify.addAll(legacyHistories.keySet());
-        if (followTarget != null) notify.add(followTarget);
+        UUID ft = getFollowTarget();
+        if (ft != null) notify.add(ft);
         for (UUID id : notify) {
             ServerPlayer p = server.getPlayerList().getPlayer(id);
             if (p != null) p.sendSystemMessage(Component.translatable("stcraft.msg.returned", getName()));

@@ -16,7 +16,7 @@ public enum Relation
     FRIENDLY("friendly", 0xFF2EAD3B,
             "{{user}} is your close friend: be warm, open and glad to help.");
 
-    public static final int MIN = -10, MAX = 10, WARY_FLOOR = -6;
+    public static final int MIN = AffinityRules.MIN, MAX = AffinityRules.MAX, WARY_FLOOR = AffinityRules.WARY_MIN;
 
     private final String id;
     public final int color;
@@ -31,26 +31,11 @@ public enum Relation
 
     public static Relation of(int value)
     {
-        if (value <= -7) return HOSTILE;
-        if (value <= -3) return WARY;
-        if (value <= 2) return NEUTRAL;
-        if (value <= 6) return WARM;
-        return FRIENDLY;
+        return AffinityRules.relationOf(value);
     }
 
     public Component title()
     {
         return Component.translatable("stcraft.relation." + id);
-    }
-
-    /** Согласится ли он выполнить команду модели при таком отношении. */
-    public boolean allows(String marker)
-    {
-        boolean give = marker.regionMatches(true, 0, "[GIVE:", 0, 6);
-        return switch (this) {
-            case HOSTILE -> !give && !marker.equals("[FOLLOW]") && !marker.equals("[STAY]") && !marker.equals("[HOME]");
-            case WARY -> !give && !marker.equals("[HOME]");
-            default -> true;
-        };
     }
 }

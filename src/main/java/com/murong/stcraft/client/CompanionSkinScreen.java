@@ -1,5 +1,6 @@
 package com.murong.stcraft.client;
 
+import com.murong.stcraft.entity.AffinityRules;
 import com.murong.stcraft.entity.CompanionEntity;
 import com.murong.stcraft.entity.Relation;
 import com.murong.stcraft.network.ChatStatePayload;
@@ -52,7 +53,7 @@ public class CompanionSkinScreen extends Screen
     {
         super(Component.translatable("stcraft.settings.title", companion.getName()));
         this.companion = companion;
-        this.affinity = Mth.clamp(affinity, Relation.MIN, Relation.MAX);
+        this.affinity = AffinityRules.clamp(affinity);
         this.parent = parent;
     }
 
@@ -61,7 +62,7 @@ public class CompanionSkinScreen extends Screen
 
     public void setAffinity(int value)
     {
-        this.affinity = Mth.clamp(value, Relation.MIN, Relation.MAX);
+        this.affinity = AffinityRules.clamp(value);
         if (relationSlider != null) relationSlider.sync(this.affinity);
     }
 
@@ -219,12 +220,12 @@ public class CompanionSkinScreen extends Screen
 
     private static double toSlider(int val)
     {
-        return (double) (Mth.clamp(val, Relation.MIN, Relation.MAX) - Relation.MIN) / (Relation.MAX - Relation.MIN);
+        return (double) (AffinityRules.clamp(val) - AffinityRules.MIN) / (AffinityRules.MAX - AffinityRules.MIN);
     }
 
     private static int fromSlider(double v)
     {
-        return Mth.clamp((int) Math.round(v * (Relation.MAX - Relation.MIN)) + Relation.MIN, Relation.MIN, Relation.MAX);
+        return AffinityRules.clamp((int) Math.round(v * (AffinityRules.MAX - AffinityRules.MIN)) + AffinityRules.MIN);
     }
 
     private final class RelationSlider extends AbstractSliderButton
@@ -245,7 +246,7 @@ public class CompanionSkinScreen extends Screen
         public boolean keyPressed(int keyCode, int scanCode, int modifiers)
         {
             if (isFocused() && (keyCode == GLFW.GLFW_KEY_LEFT || keyCode == GLFW.GLFW_KEY_RIGHT)) {
-                int next = Mth.clamp(affinity + (keyCode == GLFW.GLFW_KEY_LEFT ? -1 : 1), Relation.MIN, Relation.MAX);
+                int next = AffinityRules.clamp(affinity + (keyCode == GLFW.GLFW_KEY_LEFT ? -1 : 1));
                 if (next != affinity) {
                     affinity = next;
                     this.value = toSlider(affinity);

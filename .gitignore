@@ -7,6 +7,7 @@ build/
 *.iws
 *.iml
 *.ipr
+*.md
 out/
 !**/src/**/out/
 

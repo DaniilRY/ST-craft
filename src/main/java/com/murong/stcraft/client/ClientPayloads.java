@@ -94,6 +94,11 @@ public final class ClientPayloads
                     mc.player.sendSystemMessage(Component.translatable(line.text(), line.args().toArray()).withStyle(ChatFormatting.GRAY));
                 }
 
+                else if (line.role() == ChatLine.INFO)
+                {
+                    mc.player.sendSystemMessage(Component.translatable(line.text(), line.args().toArray()).withStyle(ChatFormatting.LIGHT_PURPLE, ChatFormatting.ITALIC));
+                }
+
                 else if (line.role() == ChatLine.ERROR)
                 {
                     mc.player.sendSystemMessage(Component.translatable("stcraft.chat.error", Component.translatable(line.text(), line.args().toArray())).withStyle(ChatFormatting.RED));

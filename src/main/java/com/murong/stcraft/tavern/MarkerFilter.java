@@ -49,24 +49,35 @@ public final class MarkerFilter {
     public List<String> markers() { return found; }
 
     private static final String GIVE = "[GIVE:";
+    private static final String AFFINITY = "[AFFINITY:";
 
     private static String fullMarker(String rest) {
         for (String m : MARKERS) {
             if (rest.length() >= m.length() && rest.regionMatches(true, 0, m, 0, m.length())) return m;
         }
-        if (rest.regionMatches(true, 0, GIVE, 0, GIVE.length())) {
-            int end = rest.indexOf(']');
-            if (end > 0 && end <= 80) return rest.substring(0, end + 1);
-        }
-        return null;
+        String give = prefixMarker(rest, GIVE, 80);
+        if (give != null) return give;
+        return prefixMarker(rest, AFFINITY, 24);
     }
 
     private static boolean couldBePrefix(String rest) {
         for (String m : MARKERS) {
             if (rest.length() < m.length() && m.regionMatches(true, 0, rest, 0, rest.length())) return true;
         }
-        if (rest.length() < GIVE.length()) return GIVE.regionMatches(true, 0, rest, 0, rest.length());
-        return rest.regionMatches(true, 0, GIVE, 0, GIVE.length()) && rest.indexOf(']') < 0 && rest.length() <= 80;
+        return isPrefixOfParamMarker(rest, GIVE, 80) || isPrefixOfParamMarker(rest, AFFINITY, 24);
+    }
+
+    private static String prefixMarker(String rest, String prefix, int maxLen) {
+        if (rest.regionMatches(true, 0, prefix, 0, prefix.length())) {
+            int end = rest.indexOf(']');
+            if (end > 0 && end <= maxLen) return rest.substring(0, end + 1);
+        }
+        return null;
+    }
+
+    private static boolean isPrefixOfParamMarker(String rest, String prefix, int maxLen) {
+        if (rest.length() < prefix.length()) return prefix.regionMatches(true, 0, rest, 0, rest.length());
+        return rest.regionMatches(true, 0, prefix, 0, prefix.length()) && rest.indexOf(']') < 0 && rest.length() <= maxLen;
     }
 
     /** Последняя найденная метка ("[FOLLOW]" или "[STAY]") или null.

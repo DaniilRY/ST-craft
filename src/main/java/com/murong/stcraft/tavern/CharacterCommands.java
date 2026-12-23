@@ -23,6 +23,10 @@ public final class CharacterCommands {
                         .then(Commands.argument("name", StringArgumentType.greedyString())
                                 .executes(ctx -> summon(ctx.getSource(),
                                         StringArgumentType.getString(ctx, "name")))))
+                .then(Commands.literal("release")
+                        .then(Commands.argument("name", StringArgumentType.greedyString())
+                                .executes(ctx -> release(ctx.getSource(),
+                                        StringArgumentType.getString(ctx, "name")))))
                 .then(Commands.literal("forget")
                         .then(Commands.argument("name", StringArgumentType.greedyString())
                                 .executes(ctx -> forget(ctx.getSource(),
@@ -83,6 +87,23 @@ public final class CharacterCommands {
             g.register(avatar, e.getUUID(), level.dimension().location().toString(), e.blockPosition());
         }));
         return 1;
+    }
+
+    /** Админ-команда: освободить персонажа от сопровождения (например, если игрок ушёл с сервера). */
+    private static int release(CommandSourceStack src, String name) {
+        String wanted = name.trim();
+        for (ServerLevel lvl : src.getServer().getAllLevels()) {
+            for (Entity en : lvl.getAllEntities()) {
+                if (en instanceof CompanionEntity c && !c.isDeadOrDying()
+                        && c.getName().getString().equalsIgnoreCase(wanted)) {
+                    c.release();
+                    src.sendSystemMessage(Component.translatable("stcraft.command.character.released", c.getName()));
+                    return 1;
+                }
+            }
+        }
+        src.sendFailure(Component.translatable("stcraft.command.character.not_found", wanted));
+        return 0;
     }
 
     /** Запасной выход: забыть запись о персонаже, если он потерян (например, удалены файлы мира). */

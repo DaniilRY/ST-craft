@@ -18,34 +18,87 @@ public final class TavernChat
 {
     private final JsonObject header;
     private final List<JsonObject> messages;
+    private final boolean existsOnServer;
 
     public TavernChat(JsonObject header, List<JsonObject> messages)
     {
+        this(header, messages, false);
+    }
+
+    public TavernChat(JsonObject header, List<JsonObject> messages, boolean existsOnServer)
+    {
         this.header = header;
         this.messages = messages;
+        this.existsOnServer = existsOnServer;
+    }
+
+    /** Существовал ли .jsonl-файл на сервере Таверны на момент загрузки. */
+    public boolean existsOnServer()
+    {
+        return existsOnServer;
+    }
+
+    public TavernChat copy()
+    {
+        List<JsonObject> copied = new ArrayList<>(messages.size());
+        for (JsonObject m : messages) copied.add(m.deepCopy());
+        return new TavernChat(header.deepCopy(), copied, existsOnServer);
     }
 
     public static TavernChat parse(JsonElement json)
     {
-        if (json == null || !json.isJsonArray() || json.getAsJsonArray().isEmpty()) {
-            return new TavernChat(defaultHeader(), new ArrayList<>());
+        if (json == null || json.isJsonNull() || json.isJsonPrimitive()) {
+            throw new TavernException("stcraft.error.bad_format", json == null ? "null" : trim(json.toString()));
         }
+        if (json.isJsonObject()) {
+            JsonObject obj = json.getAsJsonObject();
+            // SillyTavern возвращает пустой объект {}, когда файла чата ещё нет на диске
+            if (obj.size() == 0) {
+                return new TavernChat(defaultHeader(), new ArrayList<>(), false);
+            }
+            if (obj.has("error") && obj.get("error").isJsonPrimitive()) {
+                throw new TavernException("stcraft.error.generic", trim(obj.get("error").getAsString()));
+            }
+            throw new TavernException("stcraft.error.bad_format", trim(obj.toString()));
+        }
+        if (!json.isJsonArray()) {
+            throw new TavernException("stcraft.error.bad_format", trim(json.toString()));
+        }
+
         JsonArray arr = json.getAsJsonArray();
+        if (arr.isEmpty()) {
+            return new TavernChat(defaultHeader(), new ArrayList<>(), false);
+        }
+
         List<JsonObject> msgs = new ArrayList<>(arr.size());
         JsonObject hdr = null;
 
         for (int i = 0; i < arr.size(); i++) {
             JsonElement el = arr.get(i);
-            if (!el.isJsonObject()) continue;
+            if (el == null || !el.isJsonObject()) {
+                throw new TavernException("stcraft.error.bad_format", trim(String.valueOf(el)));
+            }
             JsonObject obj = el.getAsJsonObject();
-            if (i == 0 && (obj.has("chat_metadata") || !obj.has("mes"))) {
+            if (obj.has("error") && !obj.has("mes") && !obj.has("chat_metadata")) {
+                throw new TavernException("stcraft.error.generic", trim(obj.toString()));
+            }
+            boolean isHeader = obj.has("chat_metadata")
+                    || (!obj.has("mes") && (obj.has("user_name") || obj.has("character_name") || obj.has("create_date")));
+            if (i == 0 && isHeader) {
                 hdr = ensureIntegrity(obj.deepCopy());
-            } else {
+            } else if (obj.has("mes")) {
                 msgs.add(obj.deepCopy());
+            } else if (i == 0 && arr.size() == 1) {
+                throw new TavernException("stcraft.error.bad_format", trim(obj.toString()));
             }
         }
         if (hdr == null) hdr = defaultHeader();
-        return new TavernChat(hdr, msgs);
+        return new TavernChat(hdr, msgs, true);
+    }
+
+    private static String trim(String s)
+    {
+        return s.length() > 200 ? s.substring(0, 200) + "…" : s;
     }
 
     private static JsonObject defaultHeader()

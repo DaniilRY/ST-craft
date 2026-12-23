@@ -16,13 +16,14 @@ public final class TavernCommands {
         d.register(Commands.literal("tavern").requires(s -> s.hasPermission(2))
                 .then(Commands.literal("ping").executes(ctx -> {
                     var src = ctx.getSource();
+                    String url = Tuning.tavernUrl();
                     CLIENT.ping().whenComplete((ok, err) -> src.getServer().execute(() -> {
                         if (err == null) {
                             src.sendSuccess(() -> Component.translatable("stcraft.command.ping.ok",
-                                    Tuning.TAVERN_URL).withStyle(ChatFormatting.GREEN), false);
+                                    url).withStyle(ChatFormatting.GREEN), false);
                         } else {
                             src.sendFailure(Component.translatable("stcraft.command.ping.fail",
-                                            Tuning.TAVERN_URL, TavernException.of(err).component())
+                                            url, TavernException.of(err).component())
                                     .withStyle(ChatFormatting.RED));
                         }
                     }));

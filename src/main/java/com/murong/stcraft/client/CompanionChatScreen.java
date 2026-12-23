@@ -65,7 +65,7 @@ public class CompanionChatScreen extends Screen {
         String keep = input == null ? "" : input.getValue();
         int l = left(), w = panelW();
         input = new EditBox(font, l, height - 28, w - 72, 20, Component.empty());
-        input.setMaxLength(Tuning.CHAT_INPUT_MAX);
+        input.setMaxLength(Tuning.chatInputMax());
         input.setValue(keep);
         addRenderableWidget(input);
         setInitialFocus(input);
@@ -282,8 +282,17 @@ public class CompanionChatScreen extends Screen {
         if (minecraft != null && minecraft.level != null
                 && minecraft.level.getEntity(entityId) instanceof CompanionEntity c) {
             if (c.isFollowing()) {
-                header.append(Component.literal(" · ").withStyle(ChatFormatting.GRAY))
-                        .append(Component.translatable("stcraft.chat.status.following").withStyle(ChatFormatting.GREEN));
+                boolean followingMe = minecraft.player != null && minecraft.player.getUUID().equals(c.getFollowTarget());
+                header.append(Component.literal(" · ").withStyle(ChatFormatting.GRAY));
+                if (followingMe) {
+                    header.append(Component.translatable("stcraft.chat.status.following").withStyle(ChatFormatting.GREEN));
+                } else if (!c.getFollowName().isEmpty()) {
+                    header.append(Component.translatable("stcraft.chat.status.following_other", c.getFollowName())
+                            .withStyle(ChatFormatting.GOLD));
+                } else {
+                    header.append(Component.translatable("stcraft.chat.status.following_someone")
+                            .withStyle(ChatFormatting.GOLD));
+                }
             } else if (c.isStaying()) {
                 header.append(Component.literal(" · ").withStyle(ChatFormatting.GRAY))
                         .append(Component.translatable("stcraft.chat.status.staying").withStyle(ChatFormatting.YELLOW));

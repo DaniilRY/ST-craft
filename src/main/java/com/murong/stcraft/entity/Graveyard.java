@@ -23,8 +23,22 @@ public class Graveyard extends SavedData
     public record Entry(CompoundTag tag, long due, int mode, UUID follow, BlockPos spot, String spotDim) {}
 
     private final List<Entry> entries = new ArrayList<>();
+    private String worldId = "";
 
     public record Where(UUID id, String dim, BlockPos pos) {}
+
+    /** Постоянный короткий ID этого мира (переживает перезапуски, но уникален при пересоздании мира с тем же именем). */
+    public String worldId() {
+        if (worldId == null || worldId.isBlank()) {
+            worldId = newWorldId();
+            setDirty();
+        }
+        return worldId;
+    }
+
+    private static String newWorldId() {
+        return UUID.randomUUID().toString().replace("-", "").substring(0, 8);
+    }
 
     /** avatar -> где его последний раз видели (нужно, чтобы не призвать второго, пока первый в незагруженном чанке). */
     private final Map<String, Where> roster = new HashMap<>();
@@ -53,6 +67,13 @@ public class Graveyard extends SavedData
 
     private static Graveyard load(CompoundTag tag, HolderLookup.Provider registries) {
         Graveyard g = new Graveyard();
+        String savedId = tag.getString("WorldId").trim();
+        if (savedId.isEmpty()) {
+            g.worldId = newWorldId();
+            g.setDirty();
+        } else {
+            g.worldId = savedId;
+        }
         for (Tag t : tag.getList("Entries", Tag.TAG_COMPOUND)) {
             CompoundTag c = (CompoundTag) t;
             g.entries.add(new Entry(c.getCompound("Entity"), c.getLong("Due"), c.getInt("Mode"),
@@ -69,6 +90,8 @@ public class Graveyard extends SavedData
 
     @Override
     public CompoundTag save(CompoundTag tag, HolderLookup.Provider registries) {
+        if (worldId == null || worldId.isBlank()) worldId = newWorldId();
+        tag.putString("WorldId", worldId);
         ListTag list = new ListTag();
         for (Entry e : entries) {
             CompoundTag c = new CompoundTag();

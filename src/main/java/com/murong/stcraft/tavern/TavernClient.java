@@ -39,6 +39,7 @@ public class TavernClient
     }
 
     private volatile String csrf;
+    private volatile String csrfUrl;
     private final Map<String, Cached<TavernCharacter>> cache = new ConcurrentHashMap<>();
     private final Map<String, Cached<List<Lorebook.Entry>>> worldCache = new ConcurrentHashMap<>();
 
@@ -190,8 +191,9 @@ public class TavernClient
 
     private CompletableFuture<Void> ensureToken()
     {
-        if (csrf != null) return CompletableFuture.completedFuture(null);
-        HttpRequest req = HttpRequest.newBuilder(URI.create(Tuning.TAVERN_URL + "/csrf-token"))
+        String baseUrl = Tuning.tavernUrl();
+        if (csrf != null && baseUrl.equals(csrfUrl)) return CompletableFuture.completedFuture(null);
+        HttpRequest req = HttpRequest.newBuilder(URI.create(baseUrl + "/csrf-token"))
                 .timeout(Duration.ofSeconds(5)).GET().build();
         return http.sendAsync(req, HttpResponse.BodyHandlers.ofString()).thenAccept(r -> {
             if (r.statusCode() != 200)
@@ -199,6 +201,7 @@ public class TavernClient
                 throw new TavernException("stcraft.error.csrf", String.valueOf(r.statusCode()));
             }
             csrf = JsonParser.parseString(r.body()).getAsJsonObject().get("token").getAsString();
+            csrfUrl = baseUrl;
         });
     }
 
@@ -206,8 +209,8 @@ public class TavernClient
     {
         long t0 = System.currentTimeMillis();
         return ensureToken().thenCompose(v -> {
-            HttpRequest req = HttpRequest.newBuilder(URI.create(Tuning.TAVERN_URL + path))
-                    .timeout(Duration.ofSeconds(Tuning.TAVERN_TIMEOUT_SECONDS))
+            HttpRequest req = HttpRequest.newBuilder(URI.create(Tuning.tavernUrl() + path))
+                    .timeout(Duration.ofSeconds(Tuning.tavernTimeoutSeconds()))
                     .header("Content-Type", "application/json")
                     .header("x-csrf-token", csrf)
                     .POST(HttpRequest.BodyPublishers.ofString(GSON.toJson(body)))
@@ -371,7 +374,6 @@ public class TavernClient
         req.addProperty("file_name", fileName);
         if (!ch.name().isBlank()) req.addProperty("ch_name", ch.name());
         req.add("chat", chat.toJsonArray());
-        req.addProperty("force", true);
         return post("/api/chats/save", req).thenCompose(v -> ensureActiveChat(ch, fileName));
     }
 
@@ -425,7 +427,7 @@ public class TavernClient
         b.addProperty("top_p", num(oai, "top_p_openai", 1));
         b.addProperty("top_k", (int) num(oai, "top_k_openai", 0));
         //b.addProperty("max_tokens", (int) num(oai, "openai_max_tokens", 300));
-        b.addProperty("max_tokens", Math.max((int) num(oai, "openai_max_tokens", 300), Tuning.MIN_REPLY_TOKENS));
+        b.addProperty("max_tokens", Math.max((int) num(oai, "openai_max_tokens", 300), Tuning.minReplyTokens()));
         b.addProperty("stream", stream);
         b.addProperty("chat_completion_source", source);
         b.addProperty("user_name", userName);
@@ -468,8 +470,8 @@ public class TavernClient
     private CompletableFuture<String> stream(JsonObject b, Consumer<String> onDelta)
     {
         return ensureToken().thenApplyAsync(v -> {
-            HttpRequest req = HttpRequest.newBuilder(URI.create(Tuning.TAVERN_URL + GENERATE))
-                    .timeout(Duration.ofSeconds(Tuning.TAVERN_TIMEOUT_SECONDS))
+            HttpRequest req = HttpRequest.newBuilder(URI.create(Tuning.tavernUrl() + GENERATE))
+                    .timeout(Duration.ofSeconds(Tuning.tavernTimeoutSeconds()))
                     .header("Content-Type", "application/json")
                     .header("x-csrf-token", csrf)
                     .POST(HttpRequest.BodyPublishers.ofString(GSON.toJson(b)))

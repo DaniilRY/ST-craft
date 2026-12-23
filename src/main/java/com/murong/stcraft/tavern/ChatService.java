@@ -2,8 +2,8 @@ package com.murong.stcraft.tavern;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
-import com.murong.stcraft.Config;
 import com.murong.stcraft.STCraft;
+import com.murong.stcraft.entity.AffinityRules;
 import com.murong.stcraft.entity.Relation;
 import net.minecraft.ChatFormatting;
 import net.minecraft.network.chat.Component;
@@ -54,6 +54,8 @@ public final class ChatService
             Throwable genError
     ) {}
 
+    private record SaveOutcome(TavernChat chat, boolean webEdited) {}
+
     private static CompletableFuture<Ctx> load(String avatar)
     {
         TavernClient t = TavernCommands.CLIENT;
@@ -72,7 +74,7 @@ public final class ChatService
         return load(avatar).thenCompose(ctx -> {
             Persona pe = PersonaService.pick(ctx.st(), selPersona, nick);
             return t.getChat(ctx.ch().avatar(), ctx.ch().name(), fileName).thenCompose(chat -> {
-                if (chat.isEmpty()) {
+                if (!chat.existsOnServer() && chat.isEmpty()) {
                     if (!legacy.isEmpty()) {
                         for (ChatLine l : legacy) {
                             if (l.role() == ChatLine.PLAYER) {
@@ -117,15 +119,16 @@ public final class ChatService
         String sel = PersonaService.selected(sp);
         String nick = sp.getGameProfile().getName();
         loadSession(c.getAvatar(), fileName, sel, nick, legacy).whenComplete((s, err) -> sp.getServer().execute(() -> {
+            int maxHistory = Tuning.historyMax();
             if (err == null) {
                 if (s.clearLegacy()) c.clearLegacyHistory(id);
-                List<ChatLine> recent = s.chat().recentChatLines(Config.HISTORY_MAX.get());
+                List<ChatLine> recent = s.chat().recentChatLines(maxHistory);
                 PacketDistributor.sendToPlayer(sp,
                         new OpenChatPayload(c.getId(), c.getName().getString(), s.pe().name(), recent));
             } else {
-                List<ChatLine> fallback = legacy.size() <= Config.HISTORY_MAX.get()
+                List<ChatLine> fallback = legacy.size() <= maxHistory
                         ? legacy
-                        : List.copyOf(legacy.subList(legacy.size() - Config.HISTORY_MAX.get(), legacy.size()));
+                        : List.copyOf(legacy.subList(legacy.size() - maxHistory, legacy.size()));
                 PacketDistributor.sendToPlayer(sp,
                         new OpenChatPayload(c.getId(), c.getName().getString(), nick, fallback));
                 tell(sp, c, errorLine(err));
@@ -143,9 +146,10 @@ public final class ChatService
         ctx.enqueueWork(() -> {
             if (!(ctx.player() instanceof ServerPlayer sp)) return;
             String text = p.text().trim();
-            if (text.isEmpty() || text.length() > Tuning.CHAT_INPUT_MAX) return;
+            if (text.isEmpty() || text.length() > Tuning.chatInputMax()) return;
+            double range = Tuning.chatRange();
             if (!(sp.level().getEntity(p.entityId()) instanceof CompanionEntity c)
-                    || c.distanceToSqr(sp) > Tuning.CHAT_RANGE * Tuning.CHAT_RANGE) {
+                    || c.distanceToSqr(sp) > range * range) {
                 reject(sp, p.entityId(), "stcraft.chat.too_far");
                 return;
             }
@@ -156,8 +160,9 @@ public final class ChatService
     public static void handleAction(ChatActionPayload p, IPayloadContext ctx) {
         ctx.enqueueWork(() -> {
             if (!(ctx.player() instanceof ServerPlayer sp)) return;
+            double range = Tuning.chatRange();
             if (!(sp.level().getEntity(p.entityId()) instanceof CompanionEntity c)
-                    || c.distanceToSqr(sp) > Tuning.CHAT_RANGE * Tuning.CHAT_RANGE) {
+                    || c.distanceToSqr(sp) > range * range) {
                 reject(sp, p.entityId(), "stcraft.chat.too_far");
                 return;
             }
@@ -191,7 +196,7 @@ public final class ChatService
                     if (err == null) {
                         if (s.clearLegacy()) c.clearLegacyHistory(id);
                         PacketDistributor.sendToPlayer(sp, new ChatHistoryPayload(
-                                c.getId(), s.chat().recentChatLines(Config.HISTORY_MAX.get()), false));
+                                c.getId(), s.chat().recentChatLines(Tuning.historyMax()), false));
                     } else {
                         tell(sp, c, errorLine(err));
                     }
@@ -267,23 +272,25 @@ public final class ChatService
             reject(sp, c.getId(), "stcraft.chat.busy");
             return;
         }
-        c.wake();
+        if (!c.isFollowingOther(sp)) c.wake();
 
         UUID id = sp.getUUID();
         ChatLine immediateNotice = null;
-        if (!c.isStaying() && c.relation(id) != Relation.HOSTILE && STOP.matcher(text).find())
-        {
-            c.stay();
-            immediateNotice = new ChatLine(ChatLine.SYSTEM, "stcraft.chat.now_staying",
-                    List.of(c.getName().getString()));
-            tell(sp, c, immediateNotice);
-        }
-        else if (!c.isFree() && RELEASE.matcher(text).find())
-        {
-            c.release();
-            immediateNotice = new ChatLine(ChatLine.SYSTEM, "stcraft.chat.now_free",
-                    List.of(c.getName().getString()));
-            tell(sp, c, immediateNotice);
+        if (c.canControlMovement(sp)) {
+            if (!c.isStaying() && c.relation(id) != Relation.HOSTILE && STOP.matcher(text).find())
+            {
+                c.stay();
+                immediateNotice = new ChatLine(ChatLine.SYSTEM, "stcraft.chat.now_staying",
+                        List.of(c.getName().getString()));
+                tell(sp, c, immediateNotice);
+            }
+            else if (!c.isFree() && c.relation(id) != Relation.HOSTILE && RELEASE.matcher(text).find())
+            {
+                c.release();
+                immediateNotice = new ChatLine(ChatLine.SYSTEM, "stcraft.chat.now_free",
+                        List.of(c.getName().getString()));
+                tell(sp, c, immediateNotice);
+            }
         }
         runTurn(sp, c, text, immediateNotice, false);
     }
@@ -300,15 +307,18 @@ public final class ChatService
         List<ChatLine> legacy = c.peekLegacyHistory(id);
         String sel = PersonaService.selected(sp);
         String nick = sp.getGameProfile().getName();
-        boolean stream = Config.STREAMING.get();
+        boolean stream = Tuning.streaming();
 
         c.setBusy(true);
         int mode = c.getMode();
+        boolean followingOther = c.isFollowingOther(sp);
+        String leaderName = followingOther ? c.resolveFollowName(sp.server) : "";
         int affinity = c.getAffinity(id);
 
         String gear = c.describeGear();
         String world = c.describeWorld();
         String seen = c.describePlayer(sp);
+        String combat = c.describeCombat();
 
         StringBuffer raw = new StringBuffer();
         MarkerFilter live = new MarkerFilter();
@@ -321,151 +331,217 @@ public final class ChatService
             }
         } : null;
 
-        loadSession(c.getAvatar(), fileName, sel, nick, legacy)
-                .thenCompose(s -> {
-                    if (newPlayerText != null) {
-                        s.chat().appendUser(s.pe(), newPlayerText);
-                        if (playerNotice != null) s.chat().appendNotice(playerNotice);
-                        return TavernCommands.CLIENT.saveChat(s.ch(), fileName, s.chat()).thenApply(v -> s);
-                    }
-                    if (isRegenerate && s.chat().removeTrailingCompanionMessage()) {
-                        return TavernCommands.CLIENT.saveChat(s.ch(), fileName, s.chat()).thenApply(v -> s);
-                    }
-                    return CompletableFuture.completedFuture(s);
-                })
-                .thenCompose(s -> {
-                    if (isRegenerate) {
-                        boolean hasPlayer = s.chat().hasPlayerMessage();
-                        List<ChatLine> recent = s.chat().recentChatLines(Config.HISTORY_MAX.get());
-                        sp.getServer().execute(() -> PacketDistributor.sendToPlayer(
-                                sp, new ChatHistoryPayload(c.getId(), recent, hasPlayer)));
-                        if (!hasPlayer) {
-                            return CompletableFuture.completedFuture(new GenResult(s, "", true, null));
+        try {
+            loadSession(c.getAvatar(), fileName, sel, nick, legacy)
+                    .thenCompose(s -> {
+                        if (newPlayerText != null) {
+                            s.chat().appendUser(s.pe(), newPlayerText);
+                            if (playerNotice != null) s.chat().appendNotice(playerNotice);
+                            return TavernCommands.CLIENT.saveChat(s.ch(), fileName, s.chat()).thenApply(v -> s);
                         }
-                    }
-
-                    List<ChatLine> fullHistory = s.chat().toChatLines();
-                    Lorebook.BookPlan plan = Lorebook.planBooks(s.ch(), s.st(), s.pe());
-                    return TavernCommands.CLIENT.getWorldInfos(plan.allBooksToFetch())
-                            .thenCompose(books -> TavernCommands.CLIENT.generate(
-                                    buildMessages(s.ch(), s.st(), s.pe(), fullHistory, mode, gear, world, seen, affinity, plan, books),
-                                    s.ch().name(), s.pe().name(), s.st(), stream, onDelta))
-                            .handle((reply, genErr) -> new GenResult(s, reply, false, genErr));
-                })
-                .whenComplete((res, loadErr) -> sp.getServer().execute(() -> {
-                    if (res != null && res.session().clearLegacy()) {
-                        c.clearLegacyHistory(id);
-                    }
-                    if (loadErr != null) {
-                        c.setBusy(false);
-                        tell(sp, c, errorLine(loadErr));
-                        return;
-                    }
-                    if (res.skippedNoPlayer()) {
-                        c.setBusy(false);
-                        return;
-                    }
-
-                    Session s = res.session();
-                    Throwable genErr = res.genError();
-                    MarkerFilter f = new MarkerFilter();
-                    String textSrc = genErr == null ? res.rawReply() : raw.toString();
-                    String out = (f.accept(textSrc == null ? "" : textSrc) + f.finish()).trim();
-                    STCraft.LOGGER.info("Reply raw: {}", textSrc);
-
-                    if (!out.isEmpty()) {
-                        s.chat().appendCompanion(s.ch().name(), out, s.st().source(), s.st().model());
-                        tell(sp, c, new ChatLine(ChatLine.COMPANION, out));
-                    }
-                    if (genErr != null) {
-                        tell(sp, c, errorLine(genErr));
-                    } else if (out.isEmpty() && f.marker() == null) {
-                        tell(sp, c, new ChatLine(ChatLine.ERROR, "stcraft.chat.empty_reply"));
-                    }
-
-                    List<ChatLine> markerNotices = new ArrayList<>();
-                    for (String m : f.markers()) {
-                        ChatLine notice = applyMarker(sp, c, m);
-                        if (notice != null) {
-                            s.chat().appendNotice(notice);
-                            markerNotices.add(notice);
-                            tell(sp, c, notice);
+                        if (isRegenerate && s.chat().removeTrailingCompanionMessage()) {
+                            return TavernCommands.CLIENT.saveChat(s.ch(), fileName, s.chat()).thenApply(v -> s);
                         }
-                    }
+                        return CompletableFuture.completedFuture(s);
+                    })
+                    .thenCompose(s -> {
+                        if (isRegenerate) {
+                            boolean hasPlayer = s.chat().hasPlayerMessage();
+                            List<ChatLine> recent = s.chat().recentChatLines(Tuning.historyMax());
+                            sp.getServer().execute(() -> PacketDistributor.sendToPlayer(
+                                    sp, new ChatHistoryPayload(c.getId(), recent, hasPlayer)));
+                            if (!hasPlayer) {
+                                return CompletableFuture.completedFuture(new GenResult(s, "", true, null));
+                            }
+                        }
 
-                    // Если ответ состоял только из маркера без текста — сбрасываем индикатор ожидания на клиенте
-                    if (out.isEmpty() && genErr == null && f.marker() != null) {
-                        PacketDistributor.sendToPlayer(sp, new ChatHistoryPayload(
-                                c.getId(), s.chat().recentChatLines(Config.HISTORY_MAX.get()), false));
-                    }
+                        List<ChatLine> fullHistory = s.chat().toChatLines();
+                        Lorebook.BookPlan plan = Lorebook.planBooks(s.ch(), s.st(), s.pe());
+                        return TavernCommands.CLIENT.getWorldInfos(plan.allBooksToFetch())
+                                .thenCompose(books -> TavernCommands.CLIENT.generate(
+                                        buildMessages(s.ch(), s.st(), s.pe(), fullHistory, mode, followingOther,
+                                                leaderName, gear, world, seen, combat, affinity, plan, books),
+                                        s.ch().name(), s.pe().name(), s.st(), stream, onDelta))
+                                .handle((reply, genErr) -> new GenResult(s, reply, false, genErr));
+                    })
+                    .whenComplete((res, loadErr) -> sp.getServer().execute(() -> {
+                        boolean asyncSaving = false;
+                        try {
+                            if (res != null && res.session().clearLegacy()) {
+                                c.clearLegacyHistory(id);
+                            }
+                            if (loadErr != null) {
+                                tell(sp, c, errorLine(loadErr));
+                                return;
+                            }
+                            if (res.skippedNoPlayer()) {
+                                return;
+                            }
 
-                    if (!out.isEmpty() || !markerNotices.isEmpty()) {
-                        TavernCommands.CLIENT.saveChat(s.ch(), fileName, s.chat())
-                                .whenComplete((v, saveErr) -> {
-                                    if (saveErr != null) {
-                                        STCraft.LOGGER.warn("Failed to save companion reply to Tavern chat '{}': {}",
-                                                fileName, saveErr.toString());
-                                    }
-                                    sp.getServer().execute(() -> c.setBusy(false));
-                                });
-                    } else {
-                        c.setBusy(false);
+                            Session s = res.session();
+                            List<ChatLine> beforeGenLines = s.chat().toChatLines();
+                            Throwable genErr = res.genError();
+                            MarkerFilter f = new MarkerFilter();
+                            String textSrc = genErr == null ? res.rawReply() : raw.toString();
+                            String out = (f.accept(textSrc == null ? "" : textSrc) + f.finish()).trim();
+                            STCraft.LOGGER.info("Reply raw: {}", textSrc);
+
+                            if (!out.isEmpty()) {
+                                tell(sp, c, new ChatLine(ChatLine.COMPANION, out));
+                            }
+                            if (genErr != null) {
+                                tell(sp, c, errorLine(genErr));
+                            } else if (out.isEmpty() && f.marker() == null) {
+                                tell(sp, c, new ChatLine(ChatLine.ERROR, "stcraft.chat.empty_reply"));
+                            }
+
+                            List<ChatLine> markerNotices = new ArrayList<>();
+                            for (String m : f.markers()) {
+                                ChatLine notice = applyMarker(sp, c, m);
+                                if (notice != null) {
+                                    markerNotices.add(notice);
+                                    tell(sp, c, notice);
+                                }
+                            }
+
+                            boolean markerOnly = out.isEmpty() && genErr == null && f.marker() != null;
+                            if (!out.isEmpty() || !markerNotices.isEmpty()) {
+                                asyncSaving = true;
+                                appendReplyAndSave(s.ch(), fileName, out, s.st().source(), s.st().model(),
+                                        markerNotices, s.chat(), beforeGenLines, true)
+                                        .whenComplete((saved, saveErr) -> sp.getServer().execute(() -> {
+                                            c.setBusy(false);
+                                            if (saveErr != null) {
+                                                STCraft.LOGGER.warn("Failed to save companion reply to Tavern chat '{}': {}",
+                                                        fileName, saveErr.toString());
+                                                tell(sp, c, errorLine(saveErr));
+                                            } else if (genErr == null && (saved.webEdited() || markerOnly)) {
+                                                PacketDistributor.sendToPlayer(sp, new ChatHistoryPayload(
+                                                        c.getId(), saved.chat().recentChatLines(Tuning.historyMax()), false));
+                                            }
+                                        }));
+                            } else if (markerOnly) {
+                                // Ответ состоял только из маркера без текста и без системной записи: сбрасываем ожидание на клиенте
+                                PacketDistributor.sendToPlayer(sp, new ChatHistoryPayload(
+                                        c.getId(), s.chat().recentChatLines(Tuning.historyMax()), false));
+                            }
+                        } finally {
+                            if (!asyncSaving) c.setBusy(false);
+                        }
+                    }));
+        } catch (Throwable t) {
+            c.setBusy(false);
+            throw t;
+        }
+    }
+
+    /**
+     * Перечитывает актуальный .jsonl из Таверны перед дозаписью ответа модели,
+     * чтобы не затереть правки, сделанные в веб-интерфейсе во время генерации.
+     */
+    private static CompletableFuture<SaveOutcome> appendReplyAndSave(
+            TavernCharacter ch,
+            String fileName,
+            String replyText,
+            String api,
+            String model,
+            List<ChatLine> notices,
+            TavernChat fallbackNewChat,
+            List<ChatLine> beforeGenLines,
+            boolean allowRetry
+    ) {
+        TavernClient t = TavernCommands.CLIENT;
+        return t.getChat(ch.avatar(), ch.name(), fileName)
+                .thenCompose(latest -> {
+                    TavernChat target = latest.existsOnServer() ? latest : fallbackNewChat.copy();
+                    boolean webEdited = latest.existsOnServer() && !latest.toChatLines().equals(beforeGenLines);
+                    if (!replyText.isEmpty()) {
+                        target.appendCompanion(ch.name(), replyText, api, model);
                     }
-                }));
+                    for (ChatLine n : notices) {
+                        target.appendNotice(n);
+                    }
+                    return t.saveChat(ch, fileName, target).thenApply(v -> new SaveOutcome(target, webEdited));
+                })
+                .exceptionallyCompose(err -> {
+                    if (allowRetry) {
+                        STCraft.LOGGER.warn("Retrying chat save after concurrent change on '{}': {}",
+                                fileName, TavernException.of(err).getMessage());
+                        return appendReplyAndSave(ch, fileName, replyText, api, model, notices,
+                                fallbackNewChat, beforeGenLines, false);
+                    }
+                    return CompletableFuture.failedFuture(err);
+                });
     }
 
     public static void handleState(ChatStatePayload p, IPayloadContext ctx) {
         ctx.enqueueWork(() -> {
+            double range = Tuning.chatRange();
             if (ctx.player() instanceof ServerPlayer sp
                     && sp.level().getEntity(p.entityId()) instanceof CompanionEntity c
-                    && c.distanceToSqr(sp) <= Tuning.CHAT_RANGE * Tuning.CHAT_RANGE) {
-                c.setTalking(p.open());
+                    && (!p.open() || c.distanceToSqr(sp) <= range * range)) {
+                c.setTalking(sp.getUUID(), p.open());
             }
         });
     }
 
     private static ChatLine applyMarker(ServerPlayer sp, CompanionEntity c, String marker) {
         if (marker == null) return null;
-        List<String> name = List.of(c.getName().getString());
-        if (marker.equals("[LIKE]") || marker.equals("[DISLIKE]")) {
-            c.chatReaction(sp, marker.equals("[LIKE]"));
+        if (marker.equalsIgnoreCase("[LIKE]") || marker.equalsIgnoreCase("[DISLIKE]")) {
+            c.chatReaction(sp, marker.equalsIgnoreCase("[LIKE]"));
             return null;
         }
-        if (!c.relation(sp.getUUID()).allows(marker)) {
-            sp.displayClientMessage(Component.translatable("stcraft.relation.refused", c.getName()), true);
+
+        if (marker.regionMatches(true, 0, "[AFFINITY:", 0, 10) && marker.length() > 11) {
+            String body = marker.substring(10, marker.length() - 1).replace(" ", "").trim();
+            try {
+                int delta = Integer.parseInt(body);
+                int applied = c.applyChatAffinity(sp, delta);
+                if (Math.abs(applied) >= AffinityRules.LORE_SHIFT_MIN) {
+                    String key = applied > 0 ? "stcraft.chat.affinity_up" : "stcraft.chat.affinity_down";
+                    String signed = (applied > 0 ? "+" : "") + applied;
+                    return new ChatLine(ChatLine.INFO, key, List.of(c.getName().getString(), signed));
+                }
+            } catch (NumberFormatException ignored) {
+            }
             return null;
         }
-        if (marker.equals("[FOLLOW]")) {
-            if (!(c.isFollowing() && sp.getUUID().equals(c.getFollowTarget()))) {
-                c.follow(sp.getUUID());
-                return new ChatLine(ChatLine.SYSTEM, "stcraft.chat.now_following", name);
+
+        if (marker.regionMatches(true, 0, "[GIVE:", 0, 6)) {
+            giveFromMarker(sp, c, marker.substring(6, marker.length() - 1).trim());
+            return null;
+        }
+
+        if (marker.equalsIgnoreCase("[FOLLOW]") || marker.equalsIgnoreCase("[STAY]")
+                || marker.equalsIgnoreCase("[FREE]") || marker.equalsIgnoreCase("[GOHOME]")
+                || marker.equalsIgnoreCase("[HOME]")) {
+            if (!c.canControlMovement(sp)) {
+                sp.displayClientMessage(Component.translatable("stcraft.chat.busy_following",
+                        c.getName(), c.resolveFollowName(sp.server)), true);
+                return null;
             }
         }
-        else if (marker.equals("[STAY]"))
-        {
+
+        List<String> name = List.of(c.getName().getString());
+        if (marker.equalsIgnoreCase("[FOLLOW]")) {
+            if (!(c.isFollowing() && sp.getUUID().equals(c.getFollowTarget()))) {
+                c.follow(sp);
+                return new ChatLine(ChatLine.SYSTEM, "stcraft.chat.now_following", name);
+            }
+        } else if (marker.equalsIgnoreCase("[STAY]")) {
             if (!c.isStaying()) {
                 c.stay();
                 return new ChatLine(ChatLine.SYSTEM, "stcraft.chat.now_staying", name);
             }
-        }
-        else if (marker.equals("[FREE]"))
-        {
+        } else if (marker.equalsIgnoreCase("[FREE]")) {
             if (!c.isFree()) {
                 c.release();
                 return new ChatLine(ChatLine.SYSTEM, "stcraft.chat.now_free", name);
             }
-        }
-        else if (marker.equals("[HOME]"))
-        {
+        } else if (marker.equalsIgnoreCase("[HOME]")) {
             c.setHome(c.blockPosition());
             return new ChatLine(ChatLine.SYSTEM, "stcraft.chat.home_set", name);
-        }
-        else if (marker.regionMatches(true, 0, "[GIVE:", 0, 6))
-        {
-            giveFromMarker(sp, c, marker.substring(6, marker.length() - 1).trim());
-        }
-        else if (marker.equals("[GOHOME]"))
-        {
+        } else if (marker.equalsIgnoreCase("[GOHOME]")) {
             c.goHome();
             return new ChatLine(ChatLine.SYSTEM, "stcraft.chat.going_home", name);
         }
@@ -506,9 +582,12 @@ public final class ChatService
             Persona pe,
             List<ChatLine> history,
             int mode,
+            boolean followingOther,
+            String leaderName,
             String gear,
             String world,
             String seen,
+            String combat,
             int affinity,
             Lorebook.BookPlan plan,
             Map<String, List<Lorebook.Entry>> books
@@ -517,7 +596,7 @@ public final class ChatService
         List<ChatLine> talk = history.stream()
                 .filter(l -> l.role() == ChatLine.PLAYER || l.role() == ChatLine.COMPANION)
                 .toList();
-        int promptMax = Config.PROMPT_HISTORY.get();
+        int promptMax = Tuning.promptHistory();
         List<ChatLine> recentTalk = talk.subList(Math.max(0, talk.size() - promptMax), talk.size());
 
         Lorebook.Result lore = Lorebook.evaluate(ch, st, pe, talk, plan, books);
@@ -541,14 +620,19 @@ public final class ChatService
         if (!nsfw.isBlank()) arr.add(msg("system", nsfw));
 
         arr.add(msg("system", mac(Tuning.CHAT_HINT, ch.name(), user)));
-        String state = switch (mode) {
-            case CompanionEntity.FOLLOW -> Tuning.STATE_FOLLOWING;
-            case CompanionEntity.STAY -> Tuning.STATE_STAYING;
-            default -> Tuning.STATE_FREE;
-        };
-        arr.add(msg("system", mac(Tuning.MARKER_HINT + " " + state + " Your gear: " + gear + ". Surroundings: " + world + ". " + seen + " Mention the surroundings and what {{user}} wears only when it is relevant.", ch.name(), user)));
+        String state;
+        if (mode == CompanionEntity.FOLLOW) {
+            String leader = leaderName == null || leaderName.isBlank() ? "another player" : leaderName;
+            state = followingOther ? Tuning.STATE_FOLLOWING_OTHER.formatted(leader, leader) : Tuning.STATE_FOLLOWING;
+        } else if (mode == CompanionEntity.STAY) {
+            state = Tuning.STATE_STAYING;
+        } else {
+            state = Tuning.STATE_FREE;
+        }
+        String combatPart = (combat == null || combat.isEmpty()) ? "" : " " + combat;
+        arr.add(msg("system", mac(Tuning.MARKER_HINT + " " + state + " Your gear: " + gear + ". Surroundings: " + world + "." + combatPart + " " + seen + " Mention the surroundings and what {{user}} wears only when it is relevant.", ch.name(), user)));
         arr.add(msg("system", mac(Relation.of(affinity).prompt + " (Your relationship with {{user}} is " + affinity
-                + " on a scale from -10 to 10.) " + Tuning.REACTION_HINT, ch.name(), user)));
+                + " on a scale from " + AffinityRules.MIN + " to " + AffinityRules.MAX + ".) " + Tuning.REACTION_HINT, ch.name(), user)));
 
         appendExampleDialogues(arr, ch, st, user, lore);
 
