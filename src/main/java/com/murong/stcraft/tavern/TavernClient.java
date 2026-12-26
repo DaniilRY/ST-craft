@@ -42,6 +42,19 @@ public class TavernClient
     private volatile String csrfUrl;
     private final Map<String, Cached<TavernCharacter>> cache = new ConcurrentHashMap<>();
     private final Map<String, Cached<List<Lorebook.Entry>>> worldCache = new ConcurrentHashMap<>();
+    private final Map<String, CompletableFuture<?>> chatLocks = new ConcurrentHashMap<>();
+
+    public record TavernGroup(
+            String id,
+            String name,
+            List<String> members,
+            List<String> disabledMembers,
+            String chatId,
+            List<String> chats,
+            int autoModeDelay,
+            boolean allowSelfResponses,
+            JsonObject raw
+    ) {}
 
     public record Settings(JsonObject root, JsonObject oai, JsonObject power)
     {
@@ -115,11 +128,22 @@ public class TavernClient
 
         public String mainPrompt(String charSystemPrompt)
         {
+            return buildMainPrompt(charSystemPrompt, "{{char}}");
+        }
+
+        public String mainPromptForGroup(String charSystemPrompt, String groupNamesJoined)
+        {
+            String groupTarget = (groupNamesJoined == null || groupNamesJoined.isBlank()) ? "{{char}}" : groupNamesJoined;
+            return buildMainPrompt(charSystemPrompt, groupTarget);
+        }
+
+        private String buildMainPrompt(String charSystemPrompt, String charIfNotGroupReplacement)
+        {
             JsonObject p = findPrompt("main");
             String base = p != null && !str(p, "content").isBlank()
                     ? str(p, "content")
-                    : "Write {{char}}'s next reply in a fictional chat between {{char}} and {{user}}.";
-            base = base.replace("{{charIfNotGroup}}", "{{char}}");
+                    : "Write {{char}}'s next reply in a fictional chat between {{charIfNotGroup}} and {{user}}.";
+            base = base.replace("{{charIfNotGroup}}", charIfNotGroupReplacement);
 
             boolean forbid = p != null && bool(p, "forbid_overrides", false);
             boolean preferChar = bool(power, "prefer_character_prompt", true);
@@ -162,6 +186,18 @@ public class TavernClient
         {
             String s = str(oai, "new_chat_prompt");
             return s.isBlank() ? "[Start a new Chat]" : s;
+        }
+
+        public String newGroupChatPrompt()
+        {
+            String s = str(oai, "new_group_chat_prompt");
+            return s.isBlank() ? "[Start a new group chat. Group members: {{group}}]" : s;
+        }
+
+        public String groupNudgePrompt()
+        {
+            String s = str(oai, "group_nudge_prompt");
+            return s.isBlank() ? "[Write the next reply only as {{char}}.]" : s;
         }
 
         public String newExampleChatPrompt()
@@ -394,6 +430,138 @@ public class TavernClient
                 });
     }
 
+    public <T> CompletableFuture<T> withChatLock(String key, java.util.function.Supplier<CompletableFuture<T>> task)
+    {
+        CompletableFuture<T> next = new CompletableFuture<>();
+        CompletableFuture<?> prev = chatLocks.put(key, next);
+        Runnable start = () -> {
+            try {
+                task.get().whenComplete((res, err) -> {
+                    if (err != null) next.completeExceptionally(err);
+                    else next.complete(res);
+                });
+            } catch (Throwable t) {
+                next.completeExceptionally(t);
+            }
+        };
+        if (prev == null) start.run();
+        else prev.whenComplete((r, e) -> start.run());
+        next.whenComplete((r, e) -> chatLocks.remove(key, next));
+        return next;
+    }
+
+    private static TavernGroup parseGroup(JsonObject o)
+    {
+        String id = o.has("id") && o.get("id").isJsonPrimitive() ? o.get("id").getAsString() : "";
+        String name = str(o, "name");
+        List<String> members = new ArrayList<>();
+        if (o.has("members") && o.get("members").isJsonArray()) {
+            for (JsonElement el : o.getAsJsonArray("members")) {
+                if (el.isJsonPrimitive() && !el.getAsString().isBlank()) members.add(el.getAsString());
+            }
+        }
+        List<String> disabled = new ArrayList<>();
+        if (o.has("disabled_members") && o.get("disabled_members").isJsonArray()) {
+            for (JsonElement el : o.getAsJsonArray("disabled_members")) {
+                if (el.isJsonPrimitive() && !el.getAsString().isBlank()) disabled.add(el.getAsString());
+            }
+        }
+        String chatId = o.has("chat_id") && o.get("chat_id").isJsonPrimitive() ? o.get("chat_id").getAsString() : id;
+        List<String> chats = new ArrayList<>();
+        if (o.has("chats") && o.get("chats").isJsonArray()) {
+            for (JsonElement el : o.getAsJsonArray("chats")) {
+                if (el.isJsonPrimitive() && !el.getAsString().isBlank()) chats.add(el.getAsString());
+            }
+        }
+        if (chats.isEmpty() && !chatId.isBlank()) chats.add(chatId);
+        int delay = Math.max(1, (int) num(o, "auto_mode_delay", 5));
+        boolean allowSelf = bool(o, "allow_self_responses", false);
+        return new TavernGroup(id, name, List.copyOf(members), List.copyOf(disabled),
+                chatId, List.copyOf(chats), delay, allowSelf, o.deepCopy());
+    }
+
+    public CompletableFuture<List<TavernGroup>> listGroups()
+    {
+        return post("/api/groups/all", new JsonObject()).thenApply(json -> {
+            if (!json.isJsonArray()) return List.of();
+            List<TavernGroup> list = new ArrayList<>();
+            for (JsonElement el : json.getAsJsonArray()) {
+                if (el.isJsonObject()) list.add(parseGroup(el.getAsJsonObject()));
+            }
+            return list;
+        });
+    }
+
+    public CompletableFuture<TavernGroup> createGroup(
+            String name,
+            String chatId,
+            Collection<String> members,
+            Collection<String> disabledMembers,
+            int autoModeDelay,
+            boolean allowSelfResponses
+    ) {
+        JsonObject req = new JsonObject();
+        req.addProperty("name", name);
+        JsonArray mArr = new JsonArray();
+        for (String m : members) mArr.add(m);
+        req.add("members", mArr);
+        req.addProperty("avatar_url", "img/ai4.png");
+        req.addProperty("allow_self_responses", allowSelfResponses);
+        req.addProperty("activation_strategy", 0);
+        req.addProperty("generation_mode", 0);
+        JsonArray dArr = new JsonArray();
+        for (String d : disabledMembers) dArr.add(d);
+        req.add("disabled_members", dArr);
+        req.addProperty("fav", false);
+        req.addProperty("chat_id", chatId);
+        JsonArray cArr = new JsonArray();
+        cArr.add(chatId);
+        req.add("chats", cArr);
+        req.addProperty("auto_mode_delay", Math.max(1, autoModeDelay));
+        req.addProperty("generation_mode_join_prefix", "");
+        req.addProperty("generation_mode_join_suffix", "");
+
+        return post("/api/groups/create", req).thenCompose(json -> {
+            if (!json.isJsonObject()) throw new TavernException("stcraft.error.bad_format", json.toString());
+            TavernGroup created = parseGroup(json.getAsJsonObject());
+            return getGroupChat(created.chatId()).thenCompose(existing -> {
+                if (existing.existsOnServer()) return CompletableFuture.completedFuture(created);
+                existing.markTainted();
+                return saveGroupChat(created.chatId(), existing, false).thenApply(v -> created);
+            });
+        });
+    }
+
+    public CompletableFuture<Void> editGroup(JsonObject groupJson)
+    {
+        return post("/api/groups/edit", groupJson).thenAccept(v -> {});
+    }
+
+    public CompletableFuture<Void> deleteGroup(String groupId)
+    {
+        if (groupId == null || groupId.isBlank()) return CompletableFuture.completedFuture(null);
+        JsonObject req = new JsonObject();
+        req.addProperty("id", groupId);
+        return post("/api/groups/delete", req).thenAccept(v -> {});
+    }
+
+    public CompletableFuture<TavernChat> getGroupChat(String chatId)
+    {
+        JsonObject req = new JsonObject();
+        req.addProperty("id", chatId);
+        return post("/api/chats/group/get", req).thenApply(TavernChat::parse);
+    }
+
+    public CompletableFuture<Void> saveGroupChat(String chatId, TavernChat chat, boolean force)
+    {
+        chat.markTainted();
+        JsonObject req = new JsonObject();
+        req.addProperty("id", chatId);
+        req.add("chat", chat.toJsonArray());
+        req.addProperty("force", force);
+        return post("/api/chats/group/save", req).thenAccept(v -> {});
+    }
+
     public CompletableFuture<Settings> getSettings()
     {
         return post("/api/settings/get", new JsonObject()).thenApply(json -> {
@@ -408,6 +576,11 @@ public class TavernClient
     }
 
     public CompletableFuture<String> generate(JsonArray messages, String charName, String userName, Settings st, boolean stream, Consumer<String> onDelta)
+    {
+        return generate(messages, charName, userName, List.of(), st, stream, onDelta);
+    }
+
+    public CompletableFuture<String> generate(JsonArray messages, String charName, String userName, List<String> groupNames, Settings st, boolean stream, Consumer<String> onDelta)
     {
         JsonObject oai = st.oai();
         String source = st.source();
@@ -432,7 +605,13 @@ public class TavernClient
         b.addProperty("chat_completion_source", source);
         b.addProperty("user_name", userName);
         b.addProperty("char_name", charName);
-        b.add("group_names", new JsonArray());
+        JsonArray gNames = new JsonArray();
+        if (groupNames != null) {
+            for (String gn : groupNames) {
+                if (gn != null && !gn.isBlank()) gNames.add(gn);
+            }
+        }
+        b.add("group_names", gNames);
         b.addProperty("include_reasoning", oai.has("show_thoughts") && oai.get("show_thoughts").getAsBoolean());
         String effort = effort(source, str(oai, "reasoning_effort"));
 

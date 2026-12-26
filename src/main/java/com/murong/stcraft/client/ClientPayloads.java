@@ -70,6 +70,11 @@ public final class ClientPayloads
         });
     }
 
+    private static GroupChatScreen activeGroupChat(Minecraft mc)
+    {
+        return mc.screen instanceof GroupChatScreen gs ? gs : null;
+    }
+
     public static void handleReply(ChatReplyPayload p, IPayloadContext ctx)
     {
         ctx.enqueueWork(() -> {
@@ -86,22 +91,93 @@ public final class ClientPayloads
                 {
                     Entity e = mc.level == null ? null : mc.level.getEntity(p.entityId());
                     String name = e != null ? e.getName().getString() : "?";
-                    mc.player.sendSystemMessage(Component.literal("<" + name + "> " + line.text()));
+                    mc.player.sendSystemMessage(ChatFormat.speakerMarkdown(name, ChatFormatting.AQUA, line.text()));
                 }
-
                 else if (line.role() == ChatLine.SYSTEM)
                 {
-                    mc.player.sendSystemMessage(Component.translatable(line.text(), line.args().toArray()).withStyle(ChatFormatting.GRAY));
+                    mc.player.sendSystemMessage(ChatFormat.systemNotice(line.text(), line.args()));
                 }
-
                 else if (line.role() == ChatLine.INFO)
                 {
-                    mc.player.sendSystemMessage(Component.translatable(line.text(), line.args().toArray()).withStyle(ChatFormatting.LIGHT_PURPLE, ChatFormatting.ITALIC));
+                    mc.player.sendSystemMessage(ChatFormat.infoNotice(line.text(), line.args()));
                 }
-
                 else if (line.role() == ChatLine.ERROR)
                 {
-                    mc.player.sendSystemMessage(Component.translatable("stcraft.chat.error", Component.translatable(line.text(), line.args().toArray())).withStyle(ChatFormatting.RED));
+                    mc.player.sendSystemMessage(ChatFormat.errorNotice(line.text(), line.args()));
+                }
+            }
+        });
+    }
+
+    public static void handleOpenGroup(OpenGroupChatPayload p, IPayloadContext ctx)
+    {
+        ctx.enqueueWork(() -> {
+            Minecraft mc = Minecraft.getInstance();
+            mc.tell(() -> mc.setScreen(new GroupChatScreen(
+                    p.groupName(),
+                    p.userName(),
+                    p.members(),
+                    p.radioMode(),
+                    p.autoMode(),
+                    p.autoDelaySeconds(),
+                    p.waiting(),
+                    p.thinkingSpeaker(),
+                    p.history()
+            )));
+        });
+    }
+
+    public static void handleGroupHistory(GroupChatHistoryPayload p, IPayloadContext ctx)
+    {
+        ctx.enqueueWork(() -> {
+            GroupChatScreen gs = activeGroupChat(Minecraft.getInstance());
+            if (gs != null && gs.groupName().equalsIgnoreCase(p.groupName())) {
+                gs.setHistory(p.members(), p.autoMode(), p.autoDelaySeconds(),
+                        p.waiting(), p.thinkingSpeaker(), p.history());
+            }
+        });
+    }
+
+    public static void handleGroupMembers(GroupMembersPayload p, IPayloadContext ctx)
+    {
+        ctx.enqueueWork(() -> {
+            GroupChatScreen gs = activeGroupChat(Minecraft.getInstance());
+            if (gs != null && gs.groupName().equalsIgnoreCase(p.groupName())) {
+                gs.setMembers(p.members());
+            }
+        });
+    }
+
+    public static void handleGroupDelta(GroupChatDeltaPayload p, IPayloadContext ctx)
+    {
+        ctx.enqueueWork(() -> {
+            GroupChatScreen gs = activeGroupChat(Minecraft.getInstance());
+            if (gs != null && gs.groupName().equalsIgnoreCase(p.groupName())) {
+                gs.appendDelta(p.speaker(), p.text());
+            }
+        });
+    }
+
+    public static void handleGroupReply(GroupChatReplyPayload p, IPayloadContext ctx)
+    {
+        ctx.enqueueWork(() -> {
+            Minecraft mc = Minecraft.getInstance();
+            GroupChatScreen gs = activeGroupChat(mc);
+            GroupChatLine line = p.line();
+            if (gs != null && gs.groupName().equalsIgnoreCase(p.groupName())) {
+                gs.addReply(line, p.moreWaiting(), p.nextThinkingSpeaker());
+            } else if (mc.player != null && line != null && !line.text().isEmpty()) {
+                if (line.role() == ChatLine.COMPANION) {
+                    String spk = line.speaker().isBlank() ? "?" : line.speaker();
+                    mc.player.sendSystemMessage(ChatFormat.speakerMarkdown(spk, ChatFormatting.AQUA, line.text()));
+                } else if (line.role() == ChatLine.PLAYER) {
+                    mc.player.sendSystemMessage(ChatFormat.speakerMarkdown(line.speaker(), ChatFormatting.GOLD, line.text()));
+                } else if (line.role() == ChatLine.SYSTEM) {
+                    mc.player.sendSystemMessage(ChatFormat.systemNotice(line.text(), line.args()));
+                } else if (line.role() == ChatLine.INFO) {
+                    mc.player.sendSystemMessage(ChatFormat.infoNotice(line.text(), line.args()));
+                } else if (line.role() == ChatLine.ERROR) {
+                    mc.player.sendSystemMessage(ChatFormat.errorNotice(line.text(), line.args()));
                 }
             }
         });

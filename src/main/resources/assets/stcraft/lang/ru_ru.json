@@ -1,7 +1,5 @@
-
 {
   "entity.stcraft.companion": "Компаньон",
-  "stcraft.chat.you": "Вы",
   "stcraft.chat.send": "Отправить",
   "stcraft.chat.regenerate": "Перегенерировать последний ответ",
   "stcraft.chat.delete_last": "Удалить последнее сообщение",
@@ -25,7 +23,6 @@
   "stcraft.chat.too_far": "Компаньон слишком далеко",
   "stcraft.chat.busy": "Компаньон ещё отвечает",
   "stcraft.chat.mention_unknown": "Персонаж «%s» не найден поблизости",
-  "stcraft.chat.mention_sent": "Вы → %s: %s",
   "stcraft.error.csrf": "Таверна не выдала токен (HTTP %s)",
   "stcraft.error.http": "HTTP %s: %s",
   "stcraft.error.request": "%s: %s",
@@ -74,5 +71,29 @@
   "stcraft.command.character.released": "%s освобождён от сопровождения.",
   "stcraft.msg.took_all": "Вы забрали всё снаряжение у %s",
   "stcraft.msg.respawn_suffix": "(вернётся через %s с)",
-  "stcraft.msg.returned": "%s вернулся"
+  "stcraft.msg.returned": "%s вернулся",
+
+  "stcraft.group.not_in_group": "Вы не состоите в групповом чате",
+  "stcraft.group.gui.mode_local": "Рядом",
+  "stcraft.group.gui.mode_radio": "Радио",
+  "stcraft.group.gui.mode_local_tip": "Локальный режим: слышат персонажи в радиусе %s бл.",
+  "stcraft.group.gui.mode_radio_tip": "Режим радио: слышат все живые персонажи группы без ограничения дистанции",
+  "stcraft.group.gui.auto_tip": "Переключить Auto Mode (интервал %s с)",
+  "stcraft.group.gui.members_count": "участников: %s",
+  "stcraft.group.auto.on": "Авто: %s с",
+  "stcraft.group.auto.off": "Авто: выкл",
+  "stcraft.command.group.list": "Группы (%s):",
+  "stcraft.command.group.list_empty": "Групповых чатов нет",
+  "stcraft.command.group.exists": "Чат «%s» уже существует",
+  "stcraft.command.group.not_found": "Чат «%s» не найден",
+  "stcraft.command.group.already_in": "Вы уже в чате «%s»",
+  "stcraft.command.group.occupied": "В чате «%s» уже есть игрок (%s)",
+  "stcraft.command.group.created": "Создан чат «%s»",
+  "stcraft.command.group.joined": "Вы вошли в чат «%s»",
+  "stcraft.command.group.left": "Вы вышли из чата «%s»",
+  "stcraft.command.group.disbanded": "Чат «%s» расформирован",
+  "stcraft.command.group.invited": "%s добавлен в «%s»",
+  "stcraft.command.group.kicked": "%s исключён из «%s»",
+  "stcraft.command.group.muted": "%s в мьюте",
+  "stcraft.command.group.unmuted": "%s размьютен"
 }

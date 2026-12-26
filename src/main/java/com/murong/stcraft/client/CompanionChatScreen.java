@@ -197,7 +197,6 @@ public class CompanionChatScreen extends Screen {
 
     private Component format(ChatLine l) {
         Object[] a = l.args().toArray();
-        String player_name = Component.translatable("stcraft.chat.you") + " (" + userName + ")";
         return switch (l.role()) {
             case ChatLine.PLAYER -> speaker(userName, ChatFormatting.GOLD, l.text());
             case ChatLine.COMPANION -> speaker(npcName, ChatFormatting.AQUA, l.text());
@@ -305,9 +304,6 @@ public class CompanionChatScreen extends Screen {
         int dotX = width / 2 - font.width(header) / 2 - 11, dotY = 12;
         int[] half = {1, 2, 3, 3, 3, 2, 1}; // круг 7x7 по строкам
         for (int i = 0; i < half.length; i++) g.fill(dotX + 3 - half[i], dotY + i, dotX + 4 + half[i], dotY + i + 1, relation.color);
-        if (mx >= dotX - 2 && mx < dotX + 9 && my >= dotY - 2 && my < dotY + 9) {
-            g.renderTooltip(font, Component.translatable("stcraft.relation.tooltip", relation.title(), affinity), mx, my);
-        }
 
         if (minecraft != null && minecraft.level != null && minecraft.level.getEntity(entityId) instanceof LivingEntity le)
         {
@@ -333,5 +329,9 @@ public class CompanionChatScreen extends Screen {
             y += GAP;
         }
         g.disableScissor();
+
+        if (mx >= dotX - 2 && mx < dotX + 9 && my >= dotY - 2 && my < dotY + 9) {
+            g.renderTooltip(font, Component.translatable("stcraft.relation.tooltip", relation.title(), affinity), mx, dotY + 24);
+        }
     }
 }

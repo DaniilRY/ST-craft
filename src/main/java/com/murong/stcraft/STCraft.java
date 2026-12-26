@@ -4,6 +4,8 @@ import com.murong.stcraft.client.ClientPayloads;
 import com.murong.stcraft.entity.CompanionEntity;
 import com.murong.stcraft.entity.CompanionMenu;
 import com.murong.stcraft.entity.Graveyard;
+import com.murong.stcraft.group.GroupChatService;
+import com.murong.stcraft.group.GroupCommands;
 import com.murong.stcraft.network.*;
 import com.murong.stcraft.tavern.*;
 import net.minecraft.core.BlockPos;
@@ -92,7 +94,7 @@ public class STCraft
         modEventBus.addListener(STCraft::onAttributes);
 
         modEventBus.addListener((RegisterPayloadHandlersEvent e) -> {
-            var r = e.registrar("4");
+            var r = e.registrar("6");
             r.playToServer(SetSkinPayload.TYPE, SetSkinPayload.CODEC, SetSkinPayload::handle);
             r.playToServer(ChatSendPayload.TYPE, ChatSendPayload.CODEC, ChatService::handleSend);
             r.playToServer(ChatActionPayload.TYPE, ChatActionPayload.CODEC, ChatService::handleAction);
@@ -104,6 +106,15 @@ public class STCraft
             r.playToServer(SkinRequestPayload.TYPE, SkinRequestPayload.CODEC, SkinRequestPayload::handle);
             r.playToClient(AffinityPayload.TYPE, AffinityPayload.CODEC, ClientPayloads::handleAffinity);
             r.playToClient(SkinDataPayload.TYPE, SkinDataPayload.CODEC, ClientPayloads::handleSkin);
+
+            r.playToClient(OpenGroupChatPayload.TYPE, OpenGroupChatPayload.CODEC, ClientPayloads::handleOpenGroup);
+            r.playToClient(GroupChatHistoryPayload.TYPE, GroupChatHistoryPayload.CODEC, ClientPayloads::handleGroupHistory);
+            r.playToClient(GroupMembersPayload.TYPE, GroupMembersPayload.CODEC, ClientPayloads::handleGroupMembers);
+            r.playToClient(GroupChatReplyPayload.TYPE, GroupChatReplyPayload.CODEC, ClientPayloads::handleGroupReply);
+            r.playToClient(GroupChatDeltaPayload.TYPE, GroupChatDeltaPayload.CODEC, ClientPayloads::handleGroupDelta);
+            r.playToServer(GroupChatSendPayload.TYPE, GroupChatSendPayload.CODEC, GroupChatService::handleGuiSend);
+            r.playToServer(GroupChatActionPayload.TYPE, GroupChatActionPayload.CODEC, GroupChatService::handleGuiAction);
+            r.playToServer(GroupChatStatePayload.TYPE, GroupChatStatePayload.CODEC, GroupChatService::handleGuiState);
         });
 
         NeoForge.EVENT_BUS.register(this);
@@ -111,10 +122,13 @@ public class STCraft
             TavernCommands.register(e.getDispatcher());
             CharacterCommands.register(e.getDispatcher());
             PersonaCommands.register(e.getDispatcher());
+            GroupCommands.register(e.getDispatcher());
         });
         NeoForge.EVENT_BUS.addListener((PlayerEvent.Clone e) -> {
             String v = e.getOriginal().getPersistentData().getString(PersonaService.KEY);
             if (!v.isEmpty()) e.getEntity().getPersistentData().putString(PersonaService.KEY, v);
+            String vn = e.getOriginal().getPersistentData().getString(PersonaService.NAME_KEY);
+            if (!vn.isEmpty()) e.getEntity().getPersistentData().putString(PersonaService.NAME_KEY, vn);
         });
         NeoForge.EVENT_BUS.addListener((LivingDropsEvent e) -> {
             if (e.getSource().getEntity() instanceof CompanionEntity c) e.getDrops().forEach(c::markLoot);
@@ -160,6 +174,7 @@ public class STCraft
         NeoForge.EVENT_BUS.addListener((ServerTickEvent.Post e) -> {
             MinecraftServer s = e.getServer();
             if (s.getTickCount() % 20 == 0) Graveyard.get(s).tick(s);
+            GroupChatService.onServerTick(s);
         });
 
         modContainer.registerConfig(ModConfig.Type.COMMON, Config.SPEC);

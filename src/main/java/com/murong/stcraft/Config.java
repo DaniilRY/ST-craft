@@ -30,7 +30,7 @@ public class Config
         HISTORY_MAX = BUILDER.comment("Messages kept per player and companion").defineInRange("historyMax", 100, 10, 500);
         PROMPT_HISTORY = BUILDER.comment("Messages sent to the model with each request").defineInRange("promptHistory", 50, 2, 200);
         CHAT_INPUT_MAX = BUILDER.comment("Maximum length of one chat message in characters. Keep it equal on the client and the server").defineInRange("chatInputMax", 1000, 50, 4000);
-        CHAT_RANGE = BUILDER.comment("How far (in blocks) the companion can be from you while you chat with him").defineInRange("chatRange", 12.0, 3.0, 128.0);
+        CHAT_RANGE = BUILDER.comment("How far (in blocks) the companion can be from you while you chat with him").defineInRange("chatRange", 20.0, 3.0, 256.0);
         BUILDER.pop();
 
         BUILDER.push("character");

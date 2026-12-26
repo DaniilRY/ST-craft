@@ -4,6 +4,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.murong.stcraft.network.ChatLine;
+import com.murong.stcraft.network.GroupChatLine;
 
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -242,6 +243,133 @@ public final class TavernChat
             String encoded = URLEncoder.encode(persona.avatar(), StandardCharsets.UTF_8).replace("+", "%20");
             m.addProperty("force_avatar", "/thumbnail?type=persona&file=" + encoded);
         }
+        messages.add(m);
+    }
+
+    /** Элемент истории группового чата с именем и карточкой говорящего. */
+    public record GroupEntry(boolean isUser, String speakerName, String originalAvatar, String text) {}
+
+    public void markTainted()
+    {
+        if (!header.has("chat_metadata") || !header.get("chat_metadata").isJsonObject()) {
+            header.add("chat_metadata", new JsonObject());
+        }
+        header.getAsJsonObject("chat_metadata").addProperty("tainted", true);
+    }
+
+    public List<GroupEntry> toGroupEntries()
+    {
+        List<GroupEntry> out = new ArrayList<>(messages.size());
+        for (JsonObject m : messages) {
+            if (bool(m, "is_system", false)) continue;
+            boolean isUser = bool(m, "is_user", false);
+            out.add(new GroupEntry(isUser, str(m, "name"), str(m, "original_avatar"), str(m, "mes")));
+        }
+        return out;
+    }
+
+    public List<GroupChatLine> toGroupChatLines()
+    {
+        List<GroupChatLine> out = new ArrayList<>(messages.size());
+        if (header.has("chat_metadata") && header.get("chat_metadata").isJsonObject()) {
+            List<ChatLine> notices = new ArrayList<>();
+            readNotices(header.getAsJsonObject("chat_metadata"), notices);
+            for (ChatLine n : notices) out.add(GroupChatLine.fromNotice(n));
+        }
+        for (JsonObject m : messages) {
+            if (bool(m, "is_system", false)) continue;
+            boolean isUser = bool(m, "is_user", false);
+            out.add(new GroupChatLine(isUser ? ChatLine.PLAYER : ChatLine.COMPANION, str(m, "name"), str(m, "mes")));
+            if (m.has("extra") && m.get("extra").isJsonObject()) {
+                List<ChatLine> notices = new ArrayList<>();
+                readNotices(m.getAsJsonObject("extra"), notices);
+                for (ChatLine n : notices) out.add(GroupChatLine.fromNotice(n));
+            }
+        }
+        return out;
+    }
+
+    public List<GroupChatLine> recentGroupChatLines(int limit)
+    {
+        List<GroupChatLine> all = toGroupChatLines();
+        if (limit <= 0 || all.size() <= limit) return all;
+        return List.copyOf(all.subList(all.size() - limit, all.size()));
+    }
+
+    /** Удаляет последний пакет ответов персонажей группы (по gen_id или одиночный хвост) перед перегенерацией. */
+    public boolean removeTrailingGroupBatch()
+    {
+        long targetGenId = -1L;
+        boolean removedAny = false;
+        while (!messages.isEmpty()) {
+            JsonObject last = messages.get(messages.size() - 1);
+            if (bool(last, "is_system", false) || bool(last, "is_user", false)) break;
+            long thisGenId = 0L;
+            if (last.has("extra") && last.get("extra").isJsonObject()) {
+                JsonObject ex = last.getAsJsonObject("extra");
+                if (ex.has("gen_id") && ex.get("gen_id").isJsonPrimitive()) {
+                    try { thisGenId = ex.get("gen_id").getAsLong(); } catch (RuntimeException ignored) {}
+                }
+            }
+            if (!removedAny) {
+                targetGenId = thisGenId;
+                messages.remove(messages.size() - 1);
+                removedAny = true;
+                if (targetGenId <= 0L) break;
+            } else if (thisGenId > 0L && thisGenId == targetGenId) {
+                messages.remove(messages.size() - 1);
+            } else {
+                break;
+            }
+        }
+        return removedAny;
+    }
+
+    /** Текст последней реплики игрока в чате (или null, если реплик игрока ещё нет). */
+    public String lastUserMessageText()
+    {
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            JsonObject m = messages.get(i);
+            if (!bool(m, "is_system", false) && bool(m, "is_user", false)) {
+                return str(m, "mes");
+            }
+        }
+        return null;
+    }
+
+    public void appendGroupCompanion(TavernCharacter ch, String text, String api, String model, long genId)
+    {
+        String now = nowIso();
+        JsonObject extra = new JsonObject();
+        if (api != null && !api.isBlank()) extra.addProperty("api", api);
+        if (model != null && !model.isBlank()) extra.addProperty("model", model);
+        if (genId > 0) extra.addProperty("gen_id", genId);
+
+        JsonObject m = new JsonObject();
+        m.addProperty("name", ch.name());
+        m.addProperty("is_user", false);
+        m.addProperty("is_system", false);
+        m.addProperty("send_date", now);
+        m.addProperty("mes", text);
+        if (ch.avatar() != null && !ch.avatar().isBlank()) {
+            m.addProperty("original_avatar", ch.avatar());
+            String encoded = URLEncoder.encode(ch.avatar(), StandardCharsets.UTF_8).replace("+", "%20");
+            m.addProperty("force_avatar", "/thumbnail?type=avatar&file=" + encoded);
+        }
+
+        JsonArray swipes = new JsonArray();
+        swipes.add(text);
+        m.add("swipes", swipes);
+        m.addProperty("swipe_id", 0);
+
+        JsonArray swipeInfo = new JsonArray();
+        JsonObject si = new JsonObject();
+        si.addProperty("send_date", now);
+        si.add("extra", extra.deepCopy());
+        swipeInfo.add(si);
+        m.add("swipe_info", swipeInfo);
+
+        m.add("extra", extra);
         messages.add(m);
     }
 

@@ -18,7 +18,7 @@ public final class Tuning
     public static final double PICKUP_NEAR = 2.0; // просто брошенное берёт только в этом радиусе
     public static final double GIFT_ADDRESS_RANGE = 6.0; // откуда можно бросить вещь "ему"
     public static final double HOSTILE_RANGE = 12.0; // с какого расстояния нападает на врага
-    public static final double MENTION_RANGE = 64.0; // как далеко слышит обращение @имя
+    public static double mentionRange() { return get(Config.CHAT_RANGE); } // как далеко слышит обращение @имя //64
     public static final int COMBAT_MEMORY_TICKS = 3600; // 3 минуты помнит недавний бой и убитых врагов
     public static final int MAX_COMBAT_RECORDS = 16;
 
@@ -49,6 +49,10 @@ public final class Tuning
 
     // Prompts
     public static final String CHAT_HINT = "This is a conversation inside Minecraft: {{char}} is a companion standing next to {{user}} in the game world. Keep replies short, 1-3 sentences, and stay in character.";
+    public static final String GROUP_CHAT_HINT = "This is a group conversation inside Minecraft between {{user}} and companions (%s). Write ONLY {{char}}'s own reply (1-3 sentences, in character). Never write lines or actions on behalf of {{user}} or other companions, and do not prefix your reply with \"{{char}}:\".";
+    public static final String RADIO_CHAT_HINT = "This is a group conversation over radio (walkie-talkie) inside Minecraft between {{user}} and companions (%s). You may be far away from {{user}}. Write ONLY {{char}}'s own reply over the radio (1-3 sentences, in character). Never write lines on behalf of {{user}} or other companions, and do not prefix your reply with \"{{char}}:\".";
+    public static final String RADIO_FAR_NOTE = "Note: you are currently far away from {{user}} (%s), communicating by radio, so you cannot physically hand over items ([GIVE:...]) right now.";
+    public static final String AUTO_MODE_NUDGE = "[Continue the group conversation naturally as {{char}} in 1-2 short sentences, reacting to the latest remarks in character. Write ONLY as {{char}} and do not prefix with your name.]";
     public static final String MARKER_HINT = "You can walk. First answer what {{user}} said, in character. Only when {{user}} talks about where you should be, add one service tag at the very end of your reply: [FOLLOW] if you agree to follow {{user}}; [STAY] if you agree to stand still here and wait; [FREE] if {{user}} releases you and you agree to wander around the place where you were released; [GOHOME] if {{user}} tells you to go home and you agree. If {{user}} tells you that this place is your home and you accept it, add [HOME]. If {{user}} asks you to hand over something from your gear and you agree, add [GIVE:item_id:count] using the exact id from your gear list, for example [GIVE:minecraft:arrow:16] for sixteen arrows. If {{user}} names no amount, or asks for all of it, write [GIVE:item_id] without a count: it hands over everything you have of that item. Never offer more than your gear list shows. You have your own will: if you do not like the request or the situation, refuse in character and add no tag. You may also decide to stop following on your own. Never mention the tags. Example: \"Sure, lead the way. [FOLLOW]\"";
     public static final String REACTION_HINT = "Separately from the tags above, you may change your relationship score with {{user}} by adding [AFFINITY:+N] or [AFFINITY:-N] at the very end of your reply when {{user}}'s words genuinely affect how you feel: use +1 or -1 for ordinary kindness, care, rudeness or threats; use a larger shift (+2 to +10, or -2 to -10) ONLY when {{user}} reveals, touches upon, or violates something deeply tied to your lore, backstory, beliefs, secrets, goals, or personal triggers from your character description or world info. Most normal messages should have no affinity tag at all.";
     public static final String STATE_FOLLOWING = "Current state: you are following {{user}}.";

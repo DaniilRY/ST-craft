@@ -211,59 +211,51 @@ public final class ChatService
         c.wake();
         runTurn(sp, c, null, null, true);
     }
-    /** "@имя сообщение" в игровом чате: видят только автор и персонаж. */
+    /** Упоминание "@имя" в любой части сообщения обычного игрового чата: видят только автор и персонаж. */
     public static void handleMention(ServerChatEvent e)
     {
         String raw = e.getRawText().trim();
-        if (raw.length() < 2 || raw.charAt(0) != '@') return;
+        if (raw.length() < 2 || raw.indexOf('@') < 0) return;
         ServerPlayer sp = e.getPlayer();
         MinecraftServer server = sp.server;
-        String rest = raw.substring(1);
 
-        CompanionEntity best = null;
-        int bestLen = 0;
-        double bestDist = Double.MAX_VALUE;
-        for (ServerLevel level : server.getAllLevels())
-        {
-            for (CompanionEntity c : level.getEntities(STCraft.COMPANION.get(), x -> x.isAlive() && !x.getAvatar().isEmpty()))
-            {
-                int len = nameLength(rest, c.getName().getString());
-                if (len == 0) continue;
-                double dist = level == sp.level() ? c.distanceToSqr(sp) : Double.MAX_VALUE;
-                if (len > bestLen || (len == bestLen && dist < bestDist)) { best = c; bestLen = len; bestDist = dist; }
+        List<MentionParser.Candidate<CompanionEntity>> candidates = new ArrayList<>();
+        for (ServerLevel level : server.getAllLevels()) {
+            boolean sameLevel = level == sp.level();
+            for (CompanionEntity c : level.getEntities(STCraft.COMPANION.get(),
+                    x -> x.isAlive() && !x.isDeadOrDying() && !x.getAvatar().isEmpty())) {
+                double dist = sameLevel ? c.distanceToSqr(sp) : Double.MAX_VALUE;
+                candidates.add(new MentionParser.Candidate<>(
+                        c.getAvatar(), c.getName().getString(), sameLevel, dist, c));
             }
         }
 
-        if (best == null)
-        {
-            String word = rest.split("[\\s,:]+", 2)[0];
-            if (server.getPlayerList().getPlayerByName(word) != null) return; // обращение к игроку: обычный чат
+        MentionParser.Parsed<CompanionEntity> parsed = MentionParser.parse(raw, candidates);
+        if (!parsed.hasMentions()) {
+            if (parsed.unknownTokens().isEmpty()) return;
+            for (String word : parsed.unknownTokens()) {
+                if (server.getPlayerList().getPlayerByName(word) != null) return; // обращение к игроку: обычный чат
+            }
             e.setCanceled(true); // не показываем всем то, что писали персонажу
-            sp.sendSystemMessage(Component.translatable("stcraft.chat.mention_unknown", word).withStyle(ChatFormatting.RED));
+            sp.sendSystemMessage(Component.translatable("stcraft.chat.mention_unknown",
+                    parsed.unknownTokens().get(0)).withStyle(ChatFormatting.RED));
             return;
         }
 
         e.setCanceled(true);
-        CompanionEntity c = best;
-        double dist = bestDist;
-        String text = rest.substring(bestLen).replaceFirst("^[\\s,:!]+", "").trim();
+        MentionParser.Candidate<CompanionEntity> first = parsed.mentions().get(0);
+        CompanionEntity c = first.value();
+        double dist = first.distanceSqr();
+        String text = MentionParser.stripLeadingSingleAddress(raw, parsed);
+        boolean hasText = parsed.hasMessageContent();
+        String speakerName = PersonaService.displayName(sp);
         server.execute(() -> {
-            sp.sendSystemMessage(Component.translatable("stcraft.chat.mention_sent", c.getName(), text).withStyle(ChatFormatting.GRAY));
-            if (text.isEmpty()) return;
-            if (dist > Tuning.MENTION_RANGE * Tuning.MENTION_RANGE) reject(sp, c.getId(), "stcraft.chat.too_far");
+            sp.sendSystemMessage(ChatFormat.speaker(speakerName, ChatFormatting.GOLD,
+                    parsed.formatHighlighted(ChatFormatting.WHITE, ChatFormatting.AQUA)));
+            if (!hasText || text.isEmpty()) return;
+            if (dist > Tuning.mentionRange() * Tuning.mentionRange()) reject(sp, c.getId(), "stcraft.chat.too_far");
             else send(sp, c, text);
         });
-    }
-
-    /** Сколько символов начала строки занимает имя (полное или первое слово). 0: не он. */
-    private static int nameLength(String text, String name)
-    {
-        for (String n : new String[]{name, name.split(" ", 2)[0]})
-        {
-            if (!n.isEmpty() && text.regionMatches(true, 0, n, 0, n.length())
-                    && (text.length() == n.length() || !Character.isLetterOrDigit(text.charAt(n.length())))) return n.length();
-        }
-        return 0;
     }
 
     private static void send(ServerPlayer sp, CompanionEntity c, String text)
@@ -485,7 +477,11 @@ public final class ChatService
         });
     }
 
-    private static ChatLine applyMarker(ServerPlayer sp, CompanionEntity c, String marker) {
+    public static ChatLine applyMarker(ServerPlayer sp, CompanionEntity c, String marker) {
+        return applyMarker(sp, c, marker, true);
+    }
+
+    public static ChatLine applyMarker(ServerPlayer sp, CompanionEntity c, String marker, boolean allowGive) {
         if (marker == null) return null;
         if (marker.equalsIgnoreCase("[LIKE]") || marker.equalsIgnoreCase("[DISLIKE]")) {
             c.chatReaction(sp, marker.equalsIgnoreCase("[LIKE]"));
@@ -508,7 +504,7 @@ public final class ChatService
         }
 
         if (marker.regionMatches(true, 0, "[GIVE:", 0, 6)) {
-            giveFromMarker(sp, c, marker.substring(6, marker.length() - 1).trim());
+            if (allowGive) giveFromMarker(sp, c, marker.substring(6, marker.length() - 1).trim());
             return null;
         }
 
@@ -570,10 +566,169 @@ public final class ChatService
         c.giveItem(sp, body, count);
     }
 
-    private static ChatLine errorLine(Throwable t)
+    public static ChatLine errorLine(Throwable t)
     {
         TavernException te = TavernException.of(t);
         return new ChatLine(ChatLine.ERROR, te.key(), te.args());
+    }
+
+    /** Убирает дублирующий префикс "ИмяПерсонажа: " в начале ответа модели в групповом чате. */
+    public static String stripLeadingCharPrefix(String text, String charName)
+    {
+        if (text == null || text.isEmpty() || charName == null || charName.isBlank()) return text == null ? "" : text;
+        String trimmed = text.trim();
+        String prefix = charName.trim() + ":";
+        if (trimmed.length() > prefix.length() && trimmed.regionMatches(true, 0, prefix, 0, prefix.length())) {
+            return trimmed.substring(prefix.length()).trim();
+        }
+        return trimmed;
+    }
+
+    public static JsonArray buildGroupMessages(
+            TavernCharacter ch,
+            TavernClient.Settings st,
+            Persona pe,
+            List<TavernChat.GroupEntry> groupHistory,
+            List<String> groupMemberNames,
+            boolean isRadio,
+            boolean isFarFromPlayer,
+            String distanceLabel,
+            boolean isAutoMode,
+            int mode,
+            boolean followingOther,
+            String leaderName,
+            String gear,
+            String world,
+            String seen,
+            String combat,
+            int affinity,
+            Lorebook.BookPlan plan,
+            Map<String, List<Lorebook.Entry>> books
+    ) {
+        String user = pe.name();
+        String groupJoined = String.join(", ", groupMemberNames);
+        int promptMax = Tuning.promptHistory();
+        List<TavernChat.GroupEntry> recent = groupHistory.subList(
+                Math.max(0, groupHistory.size() - promptMax), groupHistory.size());
+
+        List<ChatLine> loreScanLines = new ArrayList<>(groupHistory.size());
+        for (TavernChat.GroupEntry ge : groupHistory) {
+            boolean ownAssistant = !ge.isUser()
+                    && ((!ch.avatar().isBlank() && ch.avatar().equals(ge.originalAvatar()))
+                    || ch.name().equalsIgnoreCase(ge.speakerName()));
+            String txt = ownAssistant || ge.isUser() ? ge.text() : (ge.speakerName() + ": " + ge.text());
+            loreScanLines.add(new ChatLine(ownAssistant ? ChatLine.COMPANION : ChatLine.PLAYER, txt));
+        }
+
+        Lorebook.Result lore = Lorebook.evaluate(ch, st, pe, loreScanLines, plan, books);
+
+        JsonArray arr = new JsonArray();
+        if (!lore.before().isBlank()) arr.add(msg("system", lore.before()));
+
+        String main = macGroup(st.mainPromptForGroup(ch.systemPrompt(), groupJoined), ch.name(), user, groupJoined);
+        if (!main.isBlank()) arr.add(msg("system", main));
+
+        if (!lore.after().isBlank()) arr.add(msg("system", lore.after()));
+
+        StringBuilder card = new StringBuilder();
+        if (!ch.description().isBlank()) card.append(ch.description()).append('\n');
+        if (!ch.personality().isBlank()) card.append("{{char}}'s personality: ").append(ch.personality()).append('\n');
+        if (!ch.scenario().isBlank()) card.append("Scenario: ").append(ch.scenario()).append('\n');
+        if (!pe.description().isBlank()) card.append(pe.description()).append('\n');
+        if (!card.isEmpty()) arr.add(msg("system", macGroup(card.toString().trim(), ch.name(), user, groupJoined)));
+
+        String nsfw = macGroup(st.nsfwPrompt(), ch.name(), user, groupJoined);
+        if (!nsfw.isBlank()) arr.add(msg("system", nsfw));
+
+        String chatHintTemplate = isRadio ? Tuning.RADIO_CHAT_HINT : Tuning.GROUP_CHAT_HINT;
+        arr.add(msg("system", macGroup(chatHintTemplate.formatted(groupJoined), ch.name(), user, groupJoined)));
+
+        String state;
+        if (mode == CompanionEntity.FOLLOW) {
+            String leader = leaderName == null || leaderName.isBlank() ? "another player" : leaderName;
+            state = followingOther ? Tuning.STATE_FOLLOWING_OTHER.formatted(leader, leader) : Tuning.STATE_FOLLOWING;
+        } else if (mode == CompanionEntity.STAY) {
+            state = Tuning.STATE_STAYING;
+        } else {
+            state = Tuning.STATE_FREE;
+        }
+        String combatPart = (combat == null || combat.isEmpty()) ? "" : " " + combat;
+        String farPart = isFarFromPlayer
+                ? " " + macGroup(Tuning.RADIO_FAR_NOTE.formatted(distanceLabel), ch.name(), user, groupJoined)
+                : " " + seen;
+        arr.add(msg("system", macGroup(Tuning.MARKER_HINT + " " + state + " Your gear: " + gear
+                + ". Surroundings: " + world + "." + combatPart + farPart
+                + " Mention the surroundings only when it is relevant.", ch.name(), user, groupJoined)));
+        arr.add(msg("system", macGroup(Relation.of(affinity).prompt + " (Your relationship with {{user}} is " + affinity
+                + " on a scale from " + AffinityRules.MIN + " to " + AffinityRules.MAX + ".) " + Tuning.REACTION_HINT,
+                ch.name(), user, groupJoined)));
+
+        appendExampleDialogues(arr, ch, st, user, lore);
+
+        String newGroupChat = macGroup(st.newGroupChatPrompt(), ch.name(), user, groupJoined);
+        if (!newGroupChat.isBlank()) arr.add(msg("system", newGroupChat));
+
+        List<Lorebook.DepthInjection> injections = new ArrayList<>(lore.depthInjections());
+        if (!ch.depthPrompt().isBlank()) {
+            injections.add(new Lorebook.DepthInjection(
+                    Math.max(0, ch.depthPromptDepth()),
+                    normalizeRole(ch.depthPromptRole()),
+                    100,
+                    macGroup(ch.depthPrompt().trim(), ch.name(), user, groupJoined)));
+        }
+
+        Map<Integer, List<Lorebook.DepthInjection>> byIndex = new HashMap<>();
+        for (Lorebook.DepthInjection inj : injections) {
+            if (inj.content().isBlank()) continue;
+            int idx = Math.max(0, recent.size() - Math.max(0, inj.depth()));
+            byIndex.computeIfAbsent(idx, k -> new ArrayList<>()).add(inj);
+        }
+        Comparator<Lorebook.DepthInjection> injOrder = Comparator
+                .comparingInt(Lorebook.DepthInjection::depth).reversed()
+                .thenComparingInt(Lorebook.DepthInjection::order);
+
+        boolean hasUserMsg = false;
+        for (int i = 0; i <= recent.size(); i++) {
+            List<Lorebook.DepthInjection> atHere = byIndex.get(i);
+            if (atHere != null) {
+                atHere.sort(injOrder);
+                for (Lorebook.DepthInjection inj : atHere) {
+                    if ("user".equals(inj.role())) hasUserMsg = true;
+                    arr.add(msg(inj.role(), inj.content()));
+                }
+            }
+            if (i < recent.size()) {
+                TavernChat.GroupEntry ge = recent.get(i);
+                boolean isOwn = !ge.isUser()
+                        && ((!ch.avatar().isBlank() && ch.avatar().equals(ge.originalAvatar()))
+                        || ch.name().equalsIgnoreCase(ge.speakerName()));
+                if (isOwn) {
+                    arr.add(msg("assistant", ge.text()));
+                } else {
+                    String speaker = ge.speakerName() == null || ge.speakerName().isBlank()
+                            ? (ge.isUser() ? user : "Companion")
+                            : ge.speakerName();
+                    arr.add(msg("user", speaker + ": " + ge.text()));
+                    hasUserMsg = true;
+                }
+            }
+        }
+
+        String phi = macGroup(st.postHistoryInstructions(ch.postHistoryInstructions()), ch.name(), user, groupJoined);
+        if (!phi.isBlank()) arr.add(msg("system", phi));
+
+        String nudge = isAutoMode
+                ? macGroup(Tuning.AUTO_MODE_NUDGE, ch.name(), user, groupJoined)
+                : macGroup(st.groupNudgePrompt(), ch.name(), user, groupJoined);
+        if (!nudge.isBlank()) arr.add(msg(hasUserMsg ? "system" : "user", nudge));
+
+        return arr;
+    }
+
+    private static String macGroup(String s, String ch, String user, String group)
+    {
+        if (s == null || s.isEmpty()) return "";
+        return mac(s, ch, user).replace("{{group}}", group).replace("{{GROUP}}", group);
     }
 
     private static JsonArray buildMessages(

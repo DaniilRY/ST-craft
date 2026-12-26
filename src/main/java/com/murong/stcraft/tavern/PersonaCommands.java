@@ -67,6 +67,7 @@ public final class PersonaCommands {
                 return;
             }
             target.getPersistentData().putString(PersonaService.KEY, found.get().avatar());
+            PersonaService.cacheName(target, found.get().name());
             src.sendSuccess(() -> Component.translatable("stcraft.command.persona.set",
                     nick, found.get().name()), false);
         }));
@@ -76,6 +77,7 @@ public final class PersonaCommands {
     private static int reset(CommandSourceStack src, ServerPlayer target) {
         if (!allowed(src, target)) return 0;
         target.getPersistentData().remove(PersonaService.KEY);
+        target.getPersistentData().remove(PersonaService.NAME_KEY);
         String nick = target.getGameProfile().getName();
         src.sendSuccess(() -> Component.translatable("stcraft.command.persona.reset", nick), false);
         return 1;
