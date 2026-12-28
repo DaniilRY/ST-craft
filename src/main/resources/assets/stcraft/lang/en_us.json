@@ -18,6 +18,8 @@
   "stcraft.chat.busy_following": "%s is currently accompanying %s",
   "stcraft.chat.affinity_up": "%s's attitude improved significantly (%s)",
   "stcraft.chat.affinity_down": "%s's attitude worsened sharply (%s)",
+  "stcraft.chat.affinity_slight_up": "%s's attitude improved slightly (%s)",
+  "stcraft.chat.affinity_slight_down": "%s's attitude worsened slightly (%s)",
   "stcraft.chat.home_set": "%s will remember this place as home",
   "stcraft.chat.going_home": "%s goes home",
   "stcraft.chat.too_far": "The companion is too far away",

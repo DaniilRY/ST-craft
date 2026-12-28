@@ -246,6 +246,38 @@ public final class TavernChat
         messages.add(m);
     }
 
+    /** Настройки Author's Note из заголовка chat_metadata конкретного .jsonl-чата SillyTavern. */
+    public record AuthorNote(String prompt, int interval, int depth, int position, String role)
+    {
+        public static final AuthorNote EMPTY = new AuthorNote("", 0, 4, 1, "system");
+
+        public boolean isActiveForTurn(int dialogueCount)
+        {
+            if (prompt == null || prompt.isBlank() || interval <= 0) return false;
+            return interval == 1 || (dialogueCount % interval == 0);
+        }
+    }
+
+    public AuthorNote authorNote()
+    {
+        if (!header.has("chat_metadata") || !header.get("chat_metadata").isJsonObject()) {
+            return AuthorNote.EMPTY;
+        }
+        JsonObject meta = header.getAsJsonObject("chat_metadata");
+        String prompt = str(meta, "note_prompt").trim();
+        if (prompt.isEmpty()) return AuthorNote.EMPTY;
+        int interval = intVal(meta, "note_interval", 1);
+        int depth = Math.max(0, intVal(meta, "note_depth", 4));
+        int position = intVal(meta, "note_position", 1); // 0 = before scenario, 1 = in-chat @ depth, 2 = after scenario
+        int roleCode = intVal(meta, "note_role", 0);
+        String role = switch (roleCode) {
+            case 1 -> "user";
+            case 2 -> "assistant";
+            default -> "system";
+        };
+        return new AuthorNote(prompt, interval, depth, position, role);
+    }
+
     /** Элемент истории группового чата с именем и карточкой говорящего. */
     public record GroupEntry(boolean isUser, String speakerName, String originalAvatar, String text) {}
 
@@ -435,6 +467,13 @@ public final class TavernChat
     {
         JsonElement e = o.get(k);
         return e != null && e.isJsonPrimitive() ? e.getAsString() : "";
+    }
+
+    private static int intVal(JsonObject o, String k, int def)
+    {
+        JsonElement e = o.get(k);
+        if (e == null || !e.isJsonPrimitive()) return def;
+        try { return e.getAsInt(); } catch (RuntimeException ex) { return def; }
     }
 
     private static boolean bool(JsonObject o, String k, boolean def)

@@ -18,6 +18,8 @@
   "stcraft.chat.busy_following": "%s сейчас сопровождает %s",
   "stcraft.chat.affinity_up": "Отношение %s заметно улучшилось (%s)",
   "stcraft.chat.affinity_down": "Отношение %s резко ухудшилось (%s)",
+  "stcraft.chat.affinity_slight_up": "Отношение %s немного улучшилось (%s)",
+  "stcraft.chat.affinity_slight_down": "Отношение %s немного ухудшилось (%s)",
   "stcraft.chat.home_set": "%s запомнил это место как дом",
   "stcraft.chat.going_home": "%s отправляется домой",
   "stcraft.chat.too_far": "Компаньон слишком далеко",

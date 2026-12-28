@@ -26,6 +26,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
 
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public final class ChatService
@@ -35,6 +36,7 @@ public final class ChatService
     private static final Pattern STOP = Pattern.compile("(?iu)(?<!\\p{L})(стой|стоять|останься|оставайся|жди|подожди|ждать|stay|stop|wait)(?!\\p{L})");
     private static final Pattern RELEASE = Pattern.compile("(?iu)(?<!\\p{L})(свободен|свободна|гуляй|иди гулять|можешь гулять|you are free|you're free)(?!\\p{L})");
     private static final Pattern GIVE_TAIL = Pattern.compile("(?iu)^(\\d+|all|\\*)$");
+    private static final Pattern AFFINITY_VALUE = Pattern.compile("([+\\-−–—]?\\s*\\d+)");
     private static final Pattern EXAMPLE_SPLIT = Pattern.compile("(?i)<START>");
 
     private record Ctx(TavernCharacter ch, TavernClient.Settings st) {}
@@ -307,8 +309,10 @@ public final class ChatService
         String leaderName = followingOther ? c.resolveFollowName(sp.server) : "";
         int affinity = c.getAffinity(id);
 
+        String health = c.describeHealth();
         String gear = c.describeGear();
         String world = c.describeWorld();
+        String nearby = c.describeNearby();
         String seen = c.describePlayer(sp);
         String combat = c.describeCombat();
 
@@ -348,11 +352,12 @@ public final class ChatService
                         }
 
                         List<ChatLine> fullHistory = s.chat().toChatLines();
+                        TavernChat.AuthorNote authorNote = s.chat().authorNote();
                         Lorebook.BookPlan plan = Lorebook.planBooks(s.ch(), s.st(), s.pe());
                         return TavernCommands.CLIENT.getWorldInfos(plan.allBooksToFetch())
                                 .thenCompose(books -> TavernCommands.CLIENT.generate(
-                                        buildMessages(s.ch(), s.st(), s.pe(), fullHistory, mode, followingOther,
-                                                leaderName, gear, world, seen, combat, affinity, plan, books),
+                                        buildMessages(s.ch(), s.st(), s.pe(), fullHistory, authorNote, mode, followingOther,
+                                                leaderName, health, gear, world, nearby, seen, combat, affinity, plan, books),
                                         s.ch().name(), s.pe().name(), s.st(), stream, onDelta))
                                 .handle((reply, genErr) -> new GenResult(s, reply, false, genErr));
                     })
@@ -489,16 +494,27 @@ public final class ChatService
         }
 
         if (marker.regionMatches(true, 0, "[AFFINITY:", 0, 10) && marker.length() > 11) {
-            String body = marker.substring(10, marker.length() - 1).replace(" ", "").trim();
-            try {
-                int delta = Integer.parseInt(body);
-                int applied = c.applyChatAffinity(sp, delta);
-                if (Math.abs(applied) >= AffinityRules.LORE_SHIFT_MIN) {
-                    String key = applied > 0 ? "stcraft.chat.affinity_up" : "stcraft.chat.affinity_down";
-                    String signed = (applied > 0 ? "+" : "") + applied;
-                    return new ChatLine(ChatLine.INFO, key, List.of(c.getName().getString(), signed));
+            String body = marker.substring(10, marker.length() - 1).trim();
+            Matcher m = AFFINITY_VALUE.matcher(body);
+            if (m.find()) {
+                String normalized = m.group(1)
+                        .replace('−', '-')
+                        .replace('–', '-')
+                        .replace('—', '-')
+                        .replaceAll("\\s+", "");
+                try {
+                    int delta = Integer.parseInt(normalized);
+                    int applied = c.applyChatAffinity(sp, delta);
+                    if (applied != 0) {
+                        boolean major = Math.abs(applied) >= AffinityRules.LORE_SHIFT_MIN;
+                        String key = applied > 0
+                                ? (major ? "stcraft.chat.affinity_up" : "stcraft.chat.affinity_slight_up")
+                                : (major ? "stcraft.chat.affinity_down" : "stcraft.chat.affinity_slight_down");
+                        String signed = (applied > 0 ? "+" : "") + applied;
+                        return new ChatLine(ChatLine.INFO, key, List.of(c.getName().getString(), signed));
+                    }
+                } catch (NumberFormatException ignored) {
                 }
-            } catch (NumberFormatException ignored) {
             }
             return null;
         }
@@ -589,6 +605,7 @@ public final class ChatService
             TavernClient.Settings st,
             Persona pe,
             List<TavernChat.GroupEntry> groupHistory,
+            TavernChat.AuthorNote authorNote,
             List<String> groupMemberNames,
             boolean isRadio,
             boolean isFarFromPlayer,
@@ -597,8 +614,10 @@ public final class ChatService
             int mode,
             boolean followingOther,
             String leaderName,
+            String health,
             String gear,
             String world,
+            String nearby,
             String seen,
             String combat,
             int affinity,
@@ -621,6 +640,9 @@ public final class ChatService
         }
 
         Lorebook.Result lore = Lorebook.evaluate(ch, st, pe, loreScanLines, plan, books);
+        TavernClient.PresetPromptPlan presetPlan = st.customPrompts();
+        boolean activeAn = authorNote != null && authorNote.isActiveForTurn(groupHistory.size());
+        String anText = activeAn ? macGroup(authorNote.prompt(), ch.name(), user, groupJoined) : "";
 
         JsonArray arr = new JsonArray();
         if (!lore.before().isBlank()) arr.add(msg("system", lore.before()));
@@ -630,6 +652,10 @@ public final class ChatService
 
         if (!lore.after().isBlank()) arr.add(msg("system", lore.after()));
 
+        if (activeAn && authorNote.position() == 0 && !anText.isBlank()) {
+            arr.add(msg(authorNote.role(), anText));
+        }
+
         StringBuilder card = new StringBuilder();
         if (!ch.description().isBlank()) card.append(ch.description()).append('\n');
         if (!ch.personality().isBlank()) card.append("{{char}}'s personality: ").append(ch.personality()).append('\n');
@@ -637,10 +663,19 @@ public final class ChatService
         if (!pe.description().isBlank()) card.append(pe.description()).append('\n');
         if (!card.isEmpty()) arr.add(msg("system", macGroup(card.toString().trim(), ch.name(), user, groupJoined)));
 
+        if (activeAn && authorNote.position() == 2 && !anText.isBlank()) {
+            arr.add(msg(authorNote.role(), anText));
+        }
+
+        for (TavernClient.PresetPrompt pp : presetPlan.beforeHistory()) {
+            String content = macGroup(pp.content(), ch.name(), user, groupJoined);
+            if (!content.isBlank()) arr.add(msg(pp.role(), content));
+        }
+
         String nsfw = macGroup(st.nsfwPrompt(), ch.name(), user, groupJoined);
         if (!nsfw.isBlank()) arr.add(msg("system", nsfw));
 
-        String chatHintTemplate = isRadio ? Tuning.RADIO_CHAT_HINT : Tuning.GROUP_CHAT_HINT;
+        String chatHintTemplate = isRadio ? Tuning.radioChatHint() : Tuning.groupChatHint();
         arr.add(msg("system", macGroup(chatHintTemplate.formatted(groupJoined), ch.name(), user, groupJoined)));
 
         String state;
@@ -652,14 +687,19 @@ public final class ChatService
         } else {
             state = Tuning.STATE_FREE;
         }
+        String nearbyPart = (nearby == null || nearby.isEmpty()) ? "" : " " + nearby;
         String combatPart = (combat == null || combat.isEmpty()) ? "" : " " + combat;
         String farPart = isFarFromPlayer
                 ? " " + macGroup(Tuning.RADIO_FAR_NOTE.formatted(distanceLabel), ch.name(), user, groupJoined)
                 : " " + seen;
-        arr.add(msg("system", macGroup(Tuning.MARKER_HINT + " " + state + " Your gear: " + gear
-                + ". Surroundings: " + world + "." + combatPart + farPart
-                + " Mention the surroundings only when it is relevant.", ch.name(), user, groupJoined)));
-        arr.add(msg("system", macGroup(Relation.of(affinity).prompt + " (Your relationship with {{user}} is " + affinity
+        arr.add(msg("system", macGroup("[Game World Context — silent background reference] "
+                + Tuning.MARKER_HINT + " " + state
+                + " Your health: " + health + "."
+                + " Your gear: " + gear + "."
+                + " Surroundings: " + world + "."
+                + nearbyPart + combatPart + farPart
+                + " " + Tuning.WORLD_CONTEXT_NOTE, ch.name(), user, groupJoined)));
+        arr.add(msg("system", macGroup(Relation.of(affinity).prompt + " (Your relationship score with {{user}} is " + affinity
                 + " on a scale from " + AffinityRules.MIN + " to " + AffinityRules.MAX + ".) " + Tuning.REACTION_HINT,
                 ch.name(), user, groupJoined)));
 
@@ -669,6 +709,15 @@ public final class ChatService
         if (!newGroupChat.isBlank()) arr.add(msg("system", newGroupChat));
 
         List<Lorebook.DepthInjection> injections = new ArrayList<>(lore.depthInjections());
+        for (Lorebook.DepthInjection pi : presetPlan.depthInjections()) {
+            String formatted = macGroup(pi.content(), ch.name(), user, groupJoined);
+            if (!formatted.isBlank()) {
+                injections.add(new Lorebook.DepthInjection(pi.depth(), pi.role(), pi.order(), formatted));
+            }
+        }
+        if (activeAn && authorNote.position() == 1 && !anText.isBlank()) {
+            injections.add(new Lorebook.DepthInjection(authorNote.depth(), authorNote.role(), 0, anText));
+        }
         if (!ch.depthPrompt().isBlank()) {
             injections.add(new Lorebook.DepthInjection(
                     Math.max(0, ch.depthPromptDepth()),
@@ -714,8 +763,18 @@ public final class ChatService
             }
         }
 
+        for (TavernClient.PresetPrompt pp : presetPlan.afterHistory()) {
+            String content = macGroup(pp.content(), ch.name(), user, groupJoined);
+            if (!content.isBlank()) {
+                if ("user".equals(pp.role())) hasUserMsg = true;
+                arr.add(msg(pp.role(), content));
+            }
+        }
+
         String phi = macGroup(st.postHistoryInstructions(ch.postHistoryInstructions()), ch.name(), user, groupJoined);
         if (!phi.isBlank()) arr.add(msg("system", phi));
+
+        arr.add(msg("system", macGroup(Tuning.postHistoryReminder(), ch.name(), user, groupJoined)));
 
         String nudge = isAutoMode
                 ? macGroup(Tuning.AUTO_MODE_NUDGE, ch.name(), user, groupJoined)
@@ -728,7 +787,9 @@ public final class ChatService
     private static String macGroup(String s, String ch, String user, String group)
     {
         if (s == null || s.isEmpty()) return "";
-        return mac(s, ch, user).replace("{{group}}", group).replace("{{GROUP}}", group);
+        String groupTarget = (group == null || group.isBlank()) ? ch : group;
+        return mac(s.replace("{{charIfNotGroup}}", groupTarget), ch, user)
+                .replace("{{group}}", group).replace("{{GROUP}}", group);
     }
 
     private static JsonArray buildMessages(
@@ -736,11 +797,14 @@ public final class ChatService
             TavernClient.Settings st,
             Persona pe,
             List<ChatLine> history,
+            TavernChat.AuthorNote authorNote,
             int mode,
             boolean followingOther,
             String leaderName,
+            String health,
             String gear,
             String world,
+            String nearby,
             String seen,
             String combat,
             int affinity,
@@ -755,6 +819,9 @@ public final class ChatService
         List<ChatLine> recentTalk = talk.subList(Math.max(0, talk.size() - promptMax), talk.size());
 
         Lorebook.Result lore = Lorebook.evaluate(ch, st, pe, talk, plan, books);
+        TavernClient.PresetPromptPlan presetPlan = st.customPrompts();
+        boolean activeAn = authorNote != null && authorNote.isActiveForTurn(talk.size());
+        String anText = activeAn ? mac(authorNote.prompt(), ch.name(), user) : "";
 
         JsonArray arr = new JsonArray();
         if (!lore.before().isBlank()) arr.add(msg("system", lore.before()));
@@ -764,6 +831,10 @@ public final class ChatService
 
         if (!lore.after().isBlank()) arr.add(msg("system", lore.after()));
 
+        if (activeAn && authorNote.position() == 0 && !anText.isBlank()) {
+            arr.add(msg(authorNote.role(), anText));
+        }
+
         StringBuilder card = new StringBuilder();
         if (!ch.description().isBlank()) card.append(ch.description()).append('\n');
         if (!ch.personality().isBlank()) card.append("{{char}}'s personality: ").append(ch.personality()).append('\n');
@@ -771,10 +842,19 @@ public final class ChatService
         if (!pe.description().isBlank()) card.append(pe.description()).append('\n');
         if (!card.isEmpty()) arr.add(msg("system", mac(card.toString().trim(), ch.name(), user)));
 
+        if (activeAn && authorNote.position() == 2 && !anText.isBlank()) {
+            arr.add(msg(authorNote.role(), anText));
+        }
+
+        for (TavernClient.PresetPrompt pp : presetPlan.beforeHistory()) {
+            String content = mac(pp.content(), ch.name(), user);
+            if (!content.isBlank()) arr.add(msg(pp.role(), content));
+        }
+
         String nsfw = mac(st.nsfwPrompt(), ch.name(), user);
         if (!nsfw.isBlank()) arr.add(msg("system", nsfw));
 
-        arr.add(msg("system", mac(Tuning.CHAT_HINT, ch.name(), user)));
+        arr.add(msg("system", mac(Tuning.chatHint(), ch.name(), user)));
         String state;
         if (mode == CompanionEntity.FOLLOW) {
             String leader = leaderName == null || leaderName.isBlank() ? "another player" : leaderName;
@@ -784,9 +864,16 @@ public final class ChatService
         } else {
             state = Tuning.STATE_FREE;
         }
+        String nearbyPart = (nearby == null || nearby.isEmpty()) ? "" : " " + nearby;
         String combatPart = (combat == null || combat.isEmpty()) ? "" : " " + combat;
-        arr.add(msg("system", mac(Tuning.MARKER_HINT + " " + state + " Your gear: " + gear + ". Surroundings: " + world + "." + combatPart + " " + seen + " Mention the surroundings and what {{user}} wears only when it is relevant.", ch.name(), user)));
-        arr.add(msg("system", mac(Relation.of(affinity).prompt + " (Your relationship with {{user}} is " + affinity
+        arr.add(msg("system", mac("[Game World Context — silent background reference] "
+                + Tuning.MARKER_HINT + " " + state
+                + " Your health: " + health + "."
+                + " Your gear: " + gear + "."
+                + " Surroundings: " + world + "."
+                + nearbyPart + combatPart + " " + seen
+                + " " + Tuning.WORLD_CONTEXT_NOTE, ch.name(), user)));
+        arr.add(msg("system", mac(Relation.of(affinity).prompt + " (Your relationship score with {{user}} is " + affinity
                 + " on a scale from " + AffinityRules.MIN + " to " + AffinityRules.MAX + ".) " + Tuning.REACTION_HINT, ch.name(), user)));
 
         appendExampleDialogues(arr, ch, st, user, lore);
@@ -794,8 +881,17 @@ public final class ChatService
         String newChat = mac(st.newChatPrompt(), ch.name(), user);
         if (!newChat.isBlank()) arr.add(msg("system", newChat));
 
-        // Собираем глубинные вставки (World Info @Depth + Author's Note WI + Character's Note depth_prompt)
+        // Собираем глубинные вставки (World Info @Depth + Author's Note WI + пресет @Depth + Author's Note чата + Character's Note depth_prompt)
         List<Lorebook.DepthInjection> injections = new ArrayList<>(lore.depthInjections());
+        for (Lorebook.DepthInjection pi : presetPlan.depthInjections()) {
+            String formatted = mac(pi.content(), ch.name(), user);
+            if (!formatted.isBlank()) {
+                injections.add(new Lorebook.DepthInjection(pi.depth(), pi.role(), pi.order(), formatted));
+            }
+        }
+        if (activeAn && authorNote.position() == 1 && !anText.isBlank()) {
+            injections.add(new Lorebook.DepthInjection(authorNote.depth(), authorNote.role(), 0, anText));
+        }
         if (!ch.depthPrompt().isBlank()) {
             injections.add(new Lorebook.DepthInjection(
                     Math.max(0, ch.depthPromptDepth()),
@@ -828,8 +924,15 @@ public final class ChatService
             }
         }
 
+        for (TavernClient.PresetPrompt pp : presetPlan.afterHistory()) {
+            String content = mac(pp.content(), ch.name(), user);
+            if (!content.isBlank()) arr.add(msg(pp.role(), content));
+        }
+
         String phi = mac(st.postHistoryInstructions(ch.postHistoryInstructions()), ch.name(), user);
         if (!phi.isBlank()) arr.add(msg("system", phi));
+
+        arr.add(msg("system", mac(Tuning.postHistoryReminder(), ch.name(), user)));
 
         return arr;
     }
@@ -939,7 +1042,8 @@ public final class ChatService
 
     private static String mac(String s, String ch, String user) {
         if (s == null || s.isEmpty()) return "";
-        return s.replace("{{char}}", ch).replace("{{user}}", user)
+        return s.replace("{{charIfNotGroup}}", ch)
+                .replace("{{char}}", ch).replace("{{user}}", user)
                 .replace("{{CHAR}}", ch).replace("{{USER}}", user)
                 .replace("<BOT>", ch).replace("<USER>", user);
     }

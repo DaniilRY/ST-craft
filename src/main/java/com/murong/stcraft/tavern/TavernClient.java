@@ -56,8 +56,24 @@ public class TavernClient
             JsonObject raw
     ) {}
 
+    public record PresetPrompt(String role, String content) {}
+
+    public record PresetPromptPlan(
+            List<PresetPrompt> beforeHistory,
+            List<PresetPrompt> afterHistory,
+            List<Lorebook.DepthInjection> depthInjections
+    ) {
+        public static final PresetPromptPlan EMPTY = new PresetPromptPlan(List.of(), List.of(), List.of());
+    }
+
     public record Settings(JsonObject root, JsonObject oai, JsonObject power)
     {
+        private static final Set<String> BUILTIN_PROMPT_IDS = Set.of(
+                "main", "nsfw", "jailbreak",
+                "worldInfoBefore", "worldInfoAfter",
+                "charDescription", "charPersonality", "scenario", "personaDescription",
+                "dialogueExamples", "chatHistory"
+        );
         public List<Persona> personas()
         {
             List<Persona> list = new ArrayList<>();
@@ -97,28 +113,91 @@ public class TavernClient
             return null;
         }
 
-        private boolean isPromptEnabled(String id, boolean defaultEnabled)
+        private JsonArray globalPromptOrder()
         {
             JsonElement po = oai.get("prompt_order");
-            if (po != null && po.isJsonArray()) {
-                for (JsonElement group : po.getAsJsonArray()) {
-                    if (!group.isJsonObject()) continue;
-                    JsonObject go = group.getAsJsonObject();
+            if (po == null || !po.isJsonArray()) return null;
+            JsonArray arr = po.getAsJsonArray();
+            boolean hasGroups = false;
+            for (JsonElement group : arr) {
+                if (!group.isJsonObject()) continue;
+                JsonObject go = group.getAsJsonObject();
+                if (go.has("order") && go.get("order").isJsonArray()) {
+                    hasGroups = true;
                     // 100001 — глобальный порядок промптов в SillyTavern
-                    if (go.has("character_id") && (int) num(go, "character_id", 0) != 100001) continue;
-                    JsonElement order = go.get("order");
-                    if (order != null && order.isJsonArray()) {
-                        for (JsonElement item : order.getAsJsonArray()) {
-                            if (!item.isJsonObject()) continue;
-                            JsonObject io = item.getAsJsonObject();
-                            if (id.equals(str(io, "identifier"))) {
-                                return !io.has("enabled") || bool(io, "enabled", defaultEnabled);
-                            }
-                        }
+                    if (!go.has("character_id") || (int) num(go, "character_id", 0) == 100001) {
+                        return go.getAsJsonArray("order");
+                    }
+                }
+            }
+            return hasGroups ? null : arr;
+        }
+
+        private boolean isPromptEnabled(String id, boolean defaultEnabled)
+        {
+            JsonArray order = globalPromptOrder();
+            if (order != null) {
+                for (JsonElement item : order) {
+                    if (!item.isJsonObject()) continue;
+                    JsonObject io = item.getAsJsonObject();
+                    if (id.equals(str(io, "identifier"))) {
+                        return !io.has("enabled") || bool(io, "enabled", defaultEnabled);
                     }
                 }
             }
             return defaultEnabled;
+        }
+
+        /**
+         * Извлекает включённые кастомные блоки из prompt_order пресета SillyTavern
+         * (блоки до истории, блоки после истории и вставки @Depth с injection_position = 1).
+         */
+        public PresetPromptPlan customPrompts()
+        {
+            JsonArray order = globalPromptOrder();
+            if (order == null || order.isEmpty()) return PresetPromptPlan.EMPTY;
+
+            List<PresetPrompt> before = new ArrayList<>();
+            List<PresetPrompt> after = new ArrayList<>();
+            List<Lorebook.DepthInjection> atDepth = new ArrayList<>();
+            boolean seenChatHistory = false;
+
+            for (JsonElement item : order) {
+                if (!item.isJsonObject()) continue;
+                JsonObject io = item.getAsJsonObject();
+                String id = str(io, "identifier");
+                if (id.isBlank()) continue;
+                if ("chatHistory".equals(id)) {
+                    seenChatHistory = true;
+                    continue;
+                }
+                if (BUILTIN_PROMPT_IDS.contains(id)) continue;
+
+                JsonObject p = findPrompt(id);
+                if (p == null || bool(p, "marker", false)) continue;
+                boolean enabled = io.has("enabled")
+                        ? bool(io, "enabled", false)
+                        : bool(p, "enabled", false);
+                if (!enabled) continue;
+
+                String content = str(p, "content").trim();
+                if (content.isEmpty()) continue;
+
+                String rawRole = str(p, "role");
+                String role = "user".equalsIgnoreCase(rawRole) ? "user"
+                        : ("assistant".equalsIgnoreCase(rawRole) ? "assistant" : "system");
+                int injPos = (int) num(p, "injection_position", 0);
+                if (injPos == 1) {
+                    int depth = Math.max(0, (int) num(p, "injection_depth", 4));
+                    int injOrder = (int) num(p, "injection_order", 100);
+                    atDepth.add(new Lorebook.DepthInjection(depth, role, injOrder, content));
+                } else if (seenChatHistory) {
+                    after.add(new PresetPrompt(role, content));
+                } else {
+                    before.add(new PresetPrompt(role, content));
+                }
+            }
+            return new PresetPromptPlan(List.copyOf(before), List.copyOf(after), List.copyOf(atDepth));
         }
 
         public String mainPrompt()
@@ -821,11 +900,13 @@ public class TavernClient
     private static String str(JsonObject o, String k)
     {
         JsonElement e = o.get(k);
-        if ((e == null || !e.isJsonPrimitive()) && o.has("data") && o.get("data").isJsonObject())
+        String top = e != null && e.isJsonPrimitive() ? e.getAsString() : "";
+        if (top.isEmpty() && o.has("data") && o.get("data").isJsonObject())
         {
-            e = o.getAsJsonObject("data").get(k);
+            JsonElement de = o.getAsJsonObject("data").get(k);
+            if (de != null && de.isJsonPrimitive()) return de.getAsString();
         }
-        return e != null && e.isJsonPrimitive() ? e.getAsString() : "";
+        return top;
     }
 
     private static JsonObject obj(JsonObject o, String k)

@@ -873,8 +873,10 @@ public final class GroupChatService
         boolean followingOther = c.isFollowingOther(sp);
         String leaderName = followingOther ? c.resolveFollowName(server) : "";
         int affinity = c.getAffinity(sp.getUUID());
+        String health = c.describeHealth();
         String gear = c.describeGear();
         String world = c.describeWorld();
+        String nearby = c.describeNearby();
         String seen = c.describePlayer(sp);
         String combat = c.describeCombat();
 
@@ -908,9 +910,9 @@ public final class GroupChatService
                     Lorebook.BookPlan plan = Lorebook.planBooks(ch, settings, pe);
                     return client.getWorldInfos(plan.allBooksToFetch()).thenCompose(books -> {
                         JsonArray prompt = ChatService.buildGroupMessages(
-                                ch, settings, pe, groupChat.toGroupEntries(), groupMemberNames,
+                                ch, settings, pe, groupChat.toGroupEntries(), groupChat.authorNote(), groupMemberNames,
                                 isRadio, isFar, distLabel, isAutoMode,
-                                mode, followingOther, leaderName, gear, world, seen, combat, affinity,
+                                mode, followingOther, leaderName, health, gear, world, nearby, seen, combat, affinity,
                                 plan, books);
                         return client.generate(prompt, ch.name(), pe.name(), groupMemberNames, settings, stream, onDelta)
                                 .handle((reply, genErr) -> new StepOutcome(ch, reply, genErr));

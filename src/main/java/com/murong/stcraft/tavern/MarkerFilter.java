@@ -57,14 +57,14 @@ public final class MarkerFilter {
         }
         String give = prefixMarker(rest, GIVE, 80);
         if (give != null) return give;
-        return prefixMarker(rest, AFFINITY, 24);
+        return prefixMarker(rest, AFFINITY, 36);
     }
 
     private static boolean couldBePrefix(String rest) {
         for (String m : MARKERS) {
             if (rest.length() < m.length() && m.regionMatches(true, 0, rest, 0, rest.length())) return true;
         }
-        return isPrefixOfParamMarker(rest, GIVE, 80) || isPrefixOfParamMarker(rest, AFFINITY, 24);
+        return isPrefixOfParamMarker(rest, GIVE, 80) || isPrefixOfParamMarker(rest, AFFINITY, 36);
     }
 
     private static String prefixMarker(String rest, String prefix, int maxLen) {

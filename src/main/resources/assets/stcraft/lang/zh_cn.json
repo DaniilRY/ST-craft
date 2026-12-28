@@ -18,6 +18,8 @@
   "stcraft.chat.busy_following": "%s 正在跟随 %s",
   "stcraft.chat.affinity_up": "%s 对你的好感明显提升（%s）",
   "stcraft.chat.affinity_down": "%s 对你的态度急剧恶化（%s）",
+  "stcraft.chat.affinity_slight_up": "%s 对你的好感略有提升（%s）",
+  "stcraft.chat.affinity_slight_down": "%s 对你的态度略有恶化（%s）",
   "stcraft.chat.home_set": "%s 会将此地设为自己的家",
   "stcraft.chat.going_home": "%s 正在回家",
   "stcraft.chat.too_far": "伙伴距离太远",

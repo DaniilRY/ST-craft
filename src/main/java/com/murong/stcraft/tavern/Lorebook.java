@@ -304,8 +304,9 @@ public final class Lorebook
         for (String b : plan.characterBooks()) {
             charEntries.addAll(fetchedBooks.getOrDefault(b, List.of()));
         }
-        // Если внешняя книга персонажа не задана или пуста, используем встроенный в карточку character_book
-        if (charEntries.isEmpty() && !ch.embeddedBook().isEmpty()) {
+        // Если основная внешняя книга персонажа не задана или пуста, подключаем встроенный в карточку character_book
+        boolean primaryLoaded = !ch.world().isBlank() && !fetchedBooks.getOrDefault(ch.world().trim(), List.of()).isEmpty();
+        if (!primaryLoaded && !ch.embeddedBook().isEmpty()) {
             charEntries.addAll(ch.embeddedBook());
         }
 
@@ -340,7 +341,7 @@ public final class Lorebook
 
         if (sorted.isEmpty()) return Result.EMPTY;
 
-        int defaultScanDepth = Math.max(0, intOr(wis, "world_info_depth", intOr(root, "world_info_depth", 2)));
+        int defaultScanDepth = Math.max(0, intOr(wis, "world_info_depth", intOr(root, "world_info_depth", 4)));
         boolean includeNames = boolOr(wis, "world_info_include_names", boolOr(root, "world_info_include_names", true));
         boolean recursive = boolOr(wis, "world_info_recursive", boolOr(root, "world_info_recursive", false));
         int maxRecursionSteps = intOr(wis, "world_info_max_recursion_steps", intOr(root, "world_info_max_recursion_steps", 0));
@@ -469,8 +470,10 @@ public final class Lorebook
                 case POS_AFTER -> afterList.add(text);
                 case POS_EM_TOP -> emTop.add(text);
                 case POS_EM_BOTTOM -> emBottom.add(text);
-                case POS_AN_TOP, POS_AN_BOTTOM -> depthInjections.add(
-                        new DepthInjection(4, "system", e.order(), text));
+                case POS_AN_TOP -> depthInjections.add(
+                        new DepthInjection(4, "system", -1000 + e.order(), text));
+                case POS_AN_BOTTOM -> depthInjections.add(
+                        new DepthInjection(4, "system", 1000 + e.order(), text));
                 case POS_AT_DEPTH -> depthInjections.add(
                         new DepthInjection(Math.max(0, e.depth()), roleName(e.role()), e.order(), text));
                 default -> { }

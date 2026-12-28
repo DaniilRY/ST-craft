@@ -14,6 +14,7 @@ public class Config
     public static final ModConfigSpec.IntValue PROMPT_HISTORY;
     public static final ModConfigSpec.IntValue CHAT_INPUT_MAX;
     public static final ModConfigSpec.DoubleValue CHAT_RANGE;
+    public static final ModConfigSpec.BooleanValue ADAPTIVE_REPLY_LENGTH;
     public static final ModConfigSpec.IntValue RESPAWN_SECONDS;
 
     static final ModConfigSpec SPEC;
@@ -31,6 +32,7 @@ public class Config
         PROMPT_HISTORY = BUILDER.comment("Messages sent to the model with each request").defineInRange("promptHistory", 50, 2, 200);
         CHAT_INPUT_MAX = BUILDER.comment("Maximum length of one chat message in characters. Keep it equal on the client and the server").defineInRange("chatInputMax", 1000, 50, 4000);
         CHAT_RANGE = BUILDER.comment("How far (in blocks) the companion can be from you while you chat with him").defineInRange("chatRange", 20.0, 3.0, 256.0);
+        ADAPTIVE_REPLY_LENGTH = BUILDER.comment("Allow longer, detailed replies for plot, lore, and emotional topics while keeping casual chatter concise. Turn off to enforce 1-3 sentences.").define("adaptiveReplyLength", true);
         BUILDER.pop();
 
         BUILDER.push("character");

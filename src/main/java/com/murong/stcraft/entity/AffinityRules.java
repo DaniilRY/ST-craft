@@ -45,8 +45,8 @@ public final class AffinityRules
 
     // Дневные лимиты прироста (на один игровой день = 24000 тиков)
     public static final long DAY_TICKS = 24000L;
-    public static final int CHAT_DAILY_LIMIT = 2;
-    public static final int LORE_DAILY_POSITIVE_SHIFTS = 1; // не более одного крупного плюса (>= +2) за игровой день
+    public static final int CHAT_DAILY_LIMIT = 3;
+    public static final int LORE_DAILY_POSITIVE_LIMIT = 10; // суммарный дневной бюджет крупных сюжетных плюсов (>= +2)
     public static final int GIFT_DAILY_LIMIT = 3;
 
     // Скорость прощения враждебности: +1 каждые 5 минут (6000 тиков) вплоть до WARY_MIN (-6)

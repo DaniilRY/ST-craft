@@ -38,9 +38,17 @@ import net.minecraft.world.entity.ai.attributes.AttributeSupplier;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.ai.goal.*;
 import net.minecraft.world.entity.ai.goal.target.HurtByTargetGoal;
+import net.minecraft.world.entity.ai.memory.MemoryModuleType;
 import net.minecraft.world.entity.ai.navigation.GroundPathNavigation;
+import net.minecraft.world.entity.ambient.Bat;
 import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.entity.monster.ElderGuardian;
+import net.minecraft.world.entity.monster.Enemy;
+import net.minecraft.world.entity.monster.piglin.AbstractPiglin;
+import net.minecraft.world.entity.monster.piglin.PiglinBrute;
+import net.minecraft.world.entity.monster.warden.Warden;
 import net.minecraft.world.entity.player.Player;
+import net.neoforged.neoforge.common.Tags;
 import net.minecraft.world.entity.projectile.AbstractArrow;
 import net.minecraft.world.entity.projectile.Projectile;
 import net.minecraft.world.entity.projectile.ThrownTrident;
@@ -295,8 +303,8 @@ public class CompanionEntity extends PathfinderMob
 
     /**
      * Применяет изменение отношений по решению модели ([AFFINITY:±N] или [LIKE]/[DISLIKE]).
-     * Обычные комплименты (+1) ограничены дневным лимитом, крупный положительный сдвиг по лору (>= +2)
-     * разрешён раз в игровой день в полном объёме, а ухудшение отношений (< 0) не ограничено.
+     * Обычные реплики (+1) ограничены небольшим дневным лимитом, крупные сюжетные сдвиги по лору (>= +2)
+     * имеют отдельный дневной бюджет очков (до полной шкалы), а ухудшение отношений (< 0) не ограничено.
      * Возвращает фактически применённую разницу.
      */
     public int applyChatAffinity(ServerPlayer p, int rawDelta) {
@@ -306,13 +314,7 @@ public class CompanionEntity extends PathfinderMob
         if (delta < 0) {
             changeAffinity(p, delta);
         } else if (delta >= AffinityRules.LORE_SHIFT_MIN) {
-            int[] d = dailyFor(p.getUUID());
-            if (d[3] < AffinityRules.LORE_DAILY_POSITIVE_SHIFTS) {
-                d[3]++;
-                changeAffinity(p, delta);
-            } else {
-                gain(p, 1, 1, AffinityRules.CHAT_DAILY_LIMIT);
-            }
+            gain(p, delta, 3, AffinityRules.LORE_DAILY_POSITIVE_LIMIT);
         } else {
             gain(p, delta, 1, AffinityRules.CHAT_DAILY_LIMIT);
         }
@@ -846,6 +848,12 @@ public class CompanionEntity extends PathfinderMob
     }
 
     @Override
+    public void aiStep() {
+        updateSwingTime();
+        super.aiStep();
+    }
+
+    @Override
     public void tick() {
         super.tick();
         if (level().isClientSide || getAvatar().isEmpty()) return;
@@ -1297,7 +1305,41 @@ public class CompanionEntity extends PathfinderMob
                 + " carried: " + (carried.isEmpty() ? "nothing" : carried.toString().trim());
     }
 
-    /** Что он видит на игроке: надетое и то, что в руках. Только то, что заметно глазом. */
+    /** Состояние собственного здоровья персонажа для контекста модели. */
+    public String describeHealth() {
+        float hp = getHealth();
+        float max = Math.max(1.0F, getMaxHealth());
+        int maxInt = Math.max(1, Mth.ceil(max));
+        if (hp >= max - 0.05F) {
+            return maxInt + "/" + maxInt + " HP (full health)";
+        }
+        int curInt = hp <= 0.0F ? 0 : Math.max(1, Math.min(maxInt - 1, Mth.floor(hp + 0.05F)));
+        String state;
+        if (hp <= 6.0F) {
+            state = "badly wounded";
+        } else if (hp < max * 0.5F) {
+            state = "wounded";
+        } else {
+            state = "lightly hurt";
+        }
+        return curInt + "/" + maxInt + " HP (" + state + ")";
+    }
+
+    /**
+     * Визуальная оценка здоровья игрока: передаётся только если меньше половины ХП («выглядит раненым»),
+     * а при <= 6 ХП — «тяжело ранен». Голод и точные цифры ХП не передаются.
+     */
+    public static String describePlayerHealthVisually(Player p) {
+        if (p == null || p.isCreative() || p.isSpectator() || !p.isAlive()) return "";
+        float hp = p.getHealth();
+        float max = Math.max(1.0F, p.getMaxHealth());
+        if (hp < max * 0.5F) {
+            return hp <= 6.0F ? "{{user}} looks badly wounded." : "{{user}} looks wounded.";
+        }
+        return "";
+    }
+
+    /** Что он видит на игроке: надетое, что в руках, и заметные ранения. Только то, что заметно глазом. */
     public String describePlayer(Player p) {
         StringBuilder worn = new StringBuilder();
         for (EquipmentSlot s : new EquipmentSlot[]{EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET}) {
@@ -1316,8 +1358,143 @@ public class CompanionEntity extends PathfinderMob
         if (!p.getMainHandItem().isEmpty()) hands.append("main hand: ").append(seen(p.getMainHandItem())).append("; ");
         if (!p.getOffhandItem().isEmpty()) hands.append("off hand: ").append(seen(p.getOffhandItem())).append("; ");
 
+        String healthNote = describePlayerHealthVisually(p);
         return "{{user}} wears: " + (worn.isEmpty() ? "no armor" : worn.toString().trim())
-                + " {{user}} holds: " + (hands.isEmpty() ? "nothing (hands are empty)" : hands.toString().trim());
+                + " {{user}} holds: " + (hands.isEmpty() ? "nothing (hands are empty)" : hands.toString().trim())
+                + (healthNote.isEmpty() ? "" : " " + healthNote);
+    }
+
+    /** Информация о ближайших боссах, опасных мобах и других компаньонах поблизости. */
+    public String describeNearby() {
+        List<String> sections = new ArrayList<>(3);
+
+        List<Mob> bosses = new ArrayList<>();
+        List<Mob> threats = new ArrayList<>();
+        double bossRangeSq = NEARBY_BOSS_RANGE * NEARBY_BOSS_RANGE;
+        double threatRangeSq = NEARBY_THREAT_RANGE * NEARBY_THREAT_RANGE;
+
+        for (Mob mob : level().getEntitiesOfClass(Mob.class,
+                getBoundingBox().inflate(NEARBY_BOSS_RANGE, 48.0, NEARBY_BOSS_RANGE))) {
+            if (mob == this || mob instanceof CompanionEntity || !mob.isAlive() || mob.isDeadOrDying()) continue;
+            double d2 = distanceToSqr(mob);
+            if (d2 > bossRangeSq) continue;
+
+            if (isBossEntity(mob)) {
+                boolean miniBoss = (mob instanceof Warden || mob instanceof ElderGuardian)
+                        && !mob.getType().is(Tags.EntityTypes.BOSSES);
+                double maxBossDist = miniBoss ? (hasLineOfSight(mob) ? 48.0 : 32.0) : NEARBY_BOSS_RANGE;
+                if (d2 <= maxBossDist * maxBossDist) {
+                    bosses.add(mob);
+                }
+                continue;
+            }
+
+            if (d2 > threatRangeSq) continue;
+            LivingEntity mobTarget = resolveMobTarget(mob);
+            if (mob instanceof OwnableEntity own && own.getOwnerUUID() != null && mobTarget != this) continue;
+
+            boolean targetingAllies = mobTarget == this
+                    || mobTarget instanceof Player
+                    || mobTarget instanceof CompanionEntity;
+            if (!isDangerousMob(mob, mobTarget, targetingAllies)) continue;
+
+            boolean noticeable = targetingAllies
+                    || hasLineOfSight(mob)
+                    || (d2 <= 8.0 * 8.0 && Math.abs(mob.getY() - getY()) <= 3.0);
+            if (noticeable) {
+                threats.add(mob);
+            }
+        }
+
+        if (!bosses.isEmpty()) {
+            bosses.sort(Comparator.comparingDouble(this::distanceToSqr));
+            List<String> bossLabels = new ArrayList<>(Math.min(bosses.size(), 4));
+            for (int i = 0; i < Math.min(bosses.size(), 4); i++) {
+                Mob b = bosses.get(i);
+                int blocks = Math.max(1, (int) Math.round(Math.sqrt(distanceToSqr(b))));
+                bossLabels.add(entityLabel(b) + " (" + blocks + (blocks == 1 ? " block away)" : " blocks away)"));
+            }
+            sections.add("Nearby bosses: " + String.join(", ", bossLabels) + ".");
+        }
+
+        if (!threats.isEmpty()) {
+            threats.sort(Comparator.comparingDouble(this::distanceToSqr));
+            Map<String, Integer> counts = new LinkedHashMap<>();
+            boolean moreTypes = false;
+            for (Mob t : threats) {
+                String lbl = entityLabel(t);
+                if (!counts.containsKey(lbl) && counts.size() >= 6) {
+                    moreTypes = true;
+                    continue;
+                }
+                counts.merge(lbl, 1, Integer::sum);
+            }
+            String formatted = formatMobCounts(counts) + (moreTypes ? ", and more" : "");
+            sections.add("Nearby dangerous mobs: " + formatted + ".");
+        }
+
+        double compRange = Math.max(NEARBY_COMPANION_RANGE, Tuning.chatRange());
+        double compRangeSq = compRange * compRange;
+        List<CompanionEntity> companions = new ArrayList<>();
+        for (CompanionEntity other : level().getEntitiesOfClass(CompanionEntity.class,
+                getBoundingBox().inflate(compRange))) {
+            if (other == this || !other.isAlive() || other.isDeadOrDying() || other.getAvatar().isEmpty()) continue;
+            if (distanceToSqr(other) <= compRangeSq) {
+                companions.add(other);
+            }
+        }
+        if (!companions.isEmpty()) {
+            companions.sort(Comparator.comparingDouble(this::distanceToSqr));
+            List<String> compEntries = new ArrayList<>(Math.min(companions.size(), 8) + 1);
+            int limit = Math.min(companions.size(), 8);
+            for (int i = 0; i < limit; i++) {
+                CompanionEntity other = companions.get(i);
+                int blocks = Math.max(1, (int) Math.round(Math.sqrt(distanceToSqr(other))));
+                List<String> details = new ArrayList<>(3);
+                details.add(blocks + (blocks == 1 ? " block away" : " blocks away"));
+                if (other.isSleeping()) {
+                    details.add("sleeping");
+                } else if (other.getTarget() != null && other.getTarget().isAlive()) {
+                    details.add("fighting " + entityLabel(other.getTarget()));
+                }
+                float ohp = other.getHealth();
+                float omax = Math.max(1.0F, other.getMaxHealth());
+                if (ohp < omax * 0.5F) {
+                    details.add(ohp <= 6.0F ? "badly wounded" : "wounded");
+                }
+                compEntries.add(other.getName().getString() + " (" + String.join(", ", details) + ")");
+            }
+            if (companions.size() > limit) {
+                compEntries.add("and others");
+            }
+            sections.add("Other companions nearby: " + String.join(", ", compEntries) + ".");
+        }
+
+        return String.join(" ", sections);
+    }
+
+    public static boolean isBossEntity(LivingEntity e) {
+        if (e == null) return false;
+        if (e.getType().is(Tags.EntityTypes.BOSSES)) return true;
+        if (e instanceof Warden || e instanceof ElderGuardian) return true;
+        return e instanceof Enemy && e.getMaxHealth() >= 150.0F;
+    }
+
+    private static boolean isDangerousMob(Mob mob, LivingEntity mobTarget, boolean targetingAllies) {
+        if (targetingAllies) return true;
+        if (!(mob instanceof Enemy) || mob instanceof Bat) return false;
+        if (mob instanceof NeutralMob neutral && !neutral.isAngry()) return false;
+        if (mob instanceof AbstractPiglin && !(mob instanceof PiglinBrute) && mobTarget == null) return false;
+        return true;
+    }
+
+    private static LivingEntity resolveMobTarget(Mob mob) {
+        LivingEntity t = mob.getTarget();
+        if (t != null) return t;
+        if (mob.getBrain().hasMemoryValue(MemoryModuleType.ATTACK_TARGET)) {
+            return mob.getBrain().getMemory(MemoryModuleType.ATTACK_TARGET).orElse(null);
+        }
+        return null;
     }
 
     /** Краткая сводка по текущему и недавнему бою (за последние 3 минуты), чтобы персонаж помнил недавние стычки. */
